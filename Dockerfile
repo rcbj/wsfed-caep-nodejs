@@ -22,8 +22,8 @@ RUN npm ci --workspaces --include-workspace-root --ignore-scripts
 RUN apk add --no-cache openssl
 COPY packages/wsfed-caep-nodejs packages/wsfed-caep-nodejs
 COPY scripts scripts
-COPY demo/wsfed.json demo/
-RUN npm test
+COPY demo/wsfed.json demo/access.ts demo/
+RUN node scripts/ensure-iya-pep.mjs && npm test
 
 FROM node:26.12.1-alpine AS build
 WORKDIR /src
@@ -34,6 +34,10 @@ RUN npm ci --workspaces --include-workspace-root --ignore-scripts
 COPY packages/wsfed-caep-nodejs/tsconfig.json packages/wsfed-caep-nodejs/
 COPY packages/wsfed-caep-nodejs/src packages/wsfed-caep-nodejs/src
 RUN npm run build -w packages/wsfed-caep-nodejs
+# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names,
+# and the runtime stage copies dist alone; no other package's install scripts run.
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 
 FROM node:26.12.1-alpine
 ENV NODE_ENV=production
@@ -43,6 +47,7 @@ COPY packages/wsfed-caep-nodejs/package.json packages/wsfed-caep-nodejs/
 COPY demo/package.json demo/
 RUN npm ci --omit=dev --workspaces --include-workspace-root --ignore-scripts && npm cache clean --force
 COPY --from=build /src/packages/wsfed-caep-nodejs/dist packages/wsfed-caep-nodejs/dist
+COPY --from=build /src/node_modules/iya-pep/dist node_modules/iya-pep/dist
 COPY scripts/redirects.mjs scripts/trust-chain.mjs scripts/configure-iya-sts.ts scripts/
 COPY packages/wsfed-caep-nodejs/src packages/wsfed-caep-nodejs/src
 # The demo, and with it idpCa's file: demo/generated/idp-ca.pem, the iya-sts listener CA trust chain
