@@ -238,16 +238,22 @@ function assertionKeyPath(key: string, baseDir: string): string {
   return resolve(baseDir, path);
 }
 
+const PEM_CERT_BEGIN = '-----BEGIN CERTIFICATE-----';
+const PEM_CERT_END = '-----END CERTIFICATE-----';
+
 /**
  * Why `cert` (a PEM chain, leaf first) and `key` cannot be a TLS client identity, or undefined when
  * they can. The same check the first connection would make, at configuration time.
  */
 function clientIdentityProblem(cert: string, key: string): string | undefined {
-  const blocks = cert.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
-  if (!blocks?.length) return 'the certificate holds no CERTIFICATE block';
+  // The leaf is the first block. indexOf, not a lazy regex: a regex over a configuration value
+  // made of many BEGIN lines and no END is polynomial (CodeQL js/polynomial-redos).
+  const begin = cert.indexOf(PEM_CERT_BEGIN);
+  const end = begin < 0 ? -1 : cert.indexOf(PEM_CERT_END, begin + PEM_CERT_BEGIN.length);
+  if (end < 0) return 'the certificate holds no CERTIFICATE block';
   try {
     const privateKey = createPrivateKey(key);
-    const leaf = new X509Certificate(blocks[0]!);
+    const leaf = new X509Certificate(cert.slice(begin, end + PEM_CERT_END.length));
     if (!leaf.checkPrivateKey(privateKey)) return 'the private key does not match the certificate';
     return undefined;
   } catch (err) {
