@@ -271,7 +271,11 @@ let loaded: Promise<PepModule> | undefined;
 
 /** The `iya-pep` package, loaded once. Throws a config error when it cannot be fetched or has no engine. */
 export function loadPep(): Promise<PepModule> {
-  loaded ??= import('iya-pep').then((mod) => {
+  // A non-literal specifier: tsc does not resolve iya-pep, so this library builds where the package
+  // has no compiled types (the demo image installs it with --ignore-scripts, which skips its
+  // `prepare`). PepModule above is the slice this file calls. The import runs only for a pep section.
+  const specifier = 'iya-pep';
+  loaded ??= import(specifier).then((mod) => {
     const engine = mod as PepModule;
     if (!createOf(engine) || !fromJsonOf(engine)) {
       throw new WsFedError('config', 'iya-pep is installed but does not export Pep.create and PepConfig.fromJson');
