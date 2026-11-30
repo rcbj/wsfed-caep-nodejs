@@ -28,7 +28,7 @@
 //                         out at the identity provider too (wa=wsignout1.0)
 //   GET  /attribute-protected   the PEP: read on attribute-protected/attr1. 401 signed out, else httpStatus()
 //   GET  /orders/<id>     read on that order; any other method is write. No extra slash.
-//   GET  /pep-status      the embedded PEP's status, or {"configured":false}. No secret.
+//   GET  /pep-status      the embedded PEP's status, or {"configured":false}. No secret. 401 signed out.
 //   GET  /live-status     signedIn, subject (the username, not the opaque sub), receiver, events, and pep.
 //   GET  /healthz         for the container's health check
 //
@@ -57,7 +57,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EVENT, RelyingParty, SignalsReceiver, WsFedError, ssfTlsClient, statusMap, usernameOf, type AccessRequest, type SignalEvent, type WsFedLogin } from 'wsfed-caep-nodejs';
-import { decisionPage, siteNav, userMenu } from './access.ts';
+import { pepStatusAnswer, protectedAnswer, siteNav, userMenu } from './access.ts';
 import { onPort } from '../scripts/redirects.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -777,9 +777,11 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return enforce(req, res, { action, resourceType: 'order', resourceId: decodeURIComponent(order[1]) });
   }
   if (url.pathname === '/pep-status' && method === 'GET') {
-    const pep = statusMap((await relyingParty().catch(() => undefined))?.pep());
-    const body = pep ?? { configured: false };
-    return send(res, 200, JSON.stringify(body), { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    const answer = await pepStatusAnswer(
+      accountsOf(req).length > 0,
+      async () => statusMap((await relyingParty().catch(() => undefined))?.pep()),
+    );
+    return send(res, answer.status, answer.body, { 'content-type': answer.contentType, 'cache-control': 'no-store' });
   }
 
   send(res, 404, page('Not found', '<h1>Not found</h1>'));
@@ -787,15 +789,17 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
 /**
  * 401 when this browser has no signed-in account. Otherwise the PEP's status: 200 only for a Permit,
- * 403 for a Deny or any failure. The first account in the browser's set is the one decided.
+ * 403 for a Deny or any failure, a thrown one included (`protectedAnswer`). The first account in the browser's set is the one decided.
  */
 async function enforce(req: IncomingMessage, res: ServerResponse, access: AccessRequest): Promise<void> {
   const who = accountsOf(req)[0];
   if (!who) return send(res, 401, page('Sign in', '<h1>Sign in</h1><p>Sign in to continue.</p>'));
-  const rp = await relyingParty();
-  const decision = await rp.decideSession(receiver, who.sid, who.session.login, access);
-  const html = `${userMenu(who.session.login)}${decisionPage(access, decision)}`;
-  return send(res, decision.httpStatus(), page(decision.isPermit() ? 'Allowed' : 'Not allowed', html));
+  const answer = await protectedAnswer(
+    access,
+    async () => (await relyingParty()).decideSession(receiver, who.sid, who.session.login, access),
+    (err) => console.error(`the PEP could not decide ${access.action} on ${access.resourceType}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`),
+  );
+  return send(res, answer.status, page(answer.title, `${userMenu(who.session.login)}${answer.html}`));
 }
 
 const server = http.createServer((req, res) => {

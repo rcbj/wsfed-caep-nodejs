@@ -52,6 +52,53 @@ export function decisionPage(access: PageAccess, decision: PageDecision): string
   return `<h1>${esc(heading)}</h1><p>${detail}</p>`;
 }
 
+/** What a protected route answers: the status, the page title and the page body. */
+export interface ProtectedAnswer {
+  status: number;
+  title: string;
+  html: string;
+}
+
+/** The reason a failed decision shows. The real one goes to the log, never to the page. */
+export const FAILED_DECISION = 'the PEP or the relying party failed; the reason is in this application\'s log';
+
+/**
+ * Decides one protected route. `decide` builds the relying party and asks the PEP. A failure there
+ * (the relying party could not be built, the PEP threw) is a decision that could not be made: 403,
+ * heading No decision, and the error's message goes to `log` and not to the page. Every PEP failure
+ * is a 403, never a 500 a client might retry into a different answer.
+ */
+export async function protectedAnswer(
+  access: PageAccess,
+  decide: () => Promise<PageDecision & { httpStatus(): number }>,
+  log: (err: unknown) => void,
+): Promise<ProtectedAnswer> {
+  let decision: PageDecision & { httpStatus(): number };
+  try {
+    decision = await decide();
+  } catch (err) {
+    log(err);
+    const failed: PageDecision = { kind: 'unavailable', why: () => FAILED_DECISION, isPermit: () => false };
+    return { status: 403, title: 'Not allowed', html: decisionPage(access, failed) };
+  }
+  const permitted = decision.isPermit();
+  return { status: permitted ? decision.httpStatus() : 403, title: permitted ? 'Allowed' : 'Not allowed', html: decisionPage(access, decision) };
+}
+
+/**
+ * `GET /pep-status`. For a signed-in browser only, like the page that shows it (wsfed-caep-rust's
+ * demo.rs): 401 otherwise, and the relying party is not asked. Signed in, the PEP's status, or
+ * `{"configured":false}` without one. Nothing in it is secret.
+ */
+export async function pepStatusAnswer(
+  signedIn: boolean,
+  status: () => Promise<unknown>,
+): Promise<{ status: number; contentType: string; body: string }> {
+  if (!signedIn) return { status: 401, contentType: 'text/plain; charset=utf-8', body: 'sign in first' };
+  const pep = await status();
+  return { status: 200, contentType: 'application/json', body: JSON.stringify(pep ?? { configured: false }) };
+}
+
 /** The account menu: the signed-in name, another account (wfresh=0), and sign-out of every account. */
 export function userMenu(login: WsFedLogin): string {
   const name = usernameOf(login);
