@@ -186,22 +186,38 @@ describe('concurrency: the Shared Signals receiver', () => {
   it('concurrency: stop() then start() while a poll is in flight leaves one poll loop', async () => {
     const fresh = await startTransmitter();
     // The two loops would poll in step (the second joins the first's poll), so the count of polls cannot
-    // show the extra loop; its timer can. A long interval keeps that timer pending to be seen.
-    const r = new SignalsReceiver({ transmitter: fresh.url, onEndSessions: () => {}, pollIntervalMs: 5000, log: quiet });
-    const timers = () => process.getActiveResourcesInfo().filter((x) => x === 'Timeout').length;
+    // show the extra loop; its timer can. The poll interval is a value nothing else uses, and the timers
+    // armed with it are counted while they are pending.
+    const INTERVAL = 4321;
+    const pending = new Set<unknown>();
+    const realSet = globalThis.setTimeout;
+    const realClear = globalThis.clearTimeout;
+    globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      if (ms !== INTERVAL) return realSet(fn, ms, ...args);
+      const t = realSet(() => { pending.delete(t); fn(...args); }, ms);
+      pending.add(t);
+      return t;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((t: Parameters<typeof clearTimeout>[0]) => {
+      pending.delete(t);
+      realClear(t);
+    }) as typeof clearTimeout;
+    const r = new SignalsReceiver({ transmitter: fresh.url, onEndSessions: () => {}, pollIntervalMs: INTERVAL, log: quiet });
     try {
-      const baseline = timers();
       fresh.pollDelay = 150;
       await r.start(); // the first poll is now in flight, for 150 ms
       await sleep(20);
       r.stop();
       await r.start(); // a second loop; the first's poll is still in flight
       await sleep(300); // the old poll lands, and both loops have had their chance to arm a timer
-      assert.equal(timers() - baseline, 1, 'more than one poll timer is armed');
+      assert.equal(pending.size, 1, `${pending.size} poll timers are armed`);
       r.stop();
-      assert.equal(timers() - baseline, 0, 'a poll timer survived stop()');
+      assert.equal(pending.size, 0, 'a poll timer survived stop()');
     } finally {
       r.stop();
+      for (const t of pending) realClear(t as ReturnType<typeof setTimeout>);
+      globalThis.setTimeout = realSet;
+      globalThis.clearTimeout = realClear;
       await fresh.close();
     }
   });
