@@ -4,7 +4,7 @@
 // The demo's protected pages and account menu, apart from the HTTP server so a test can render them
 // without listening. The status is the PEP's: 200 only for a Permit, 403 for a Deny and for Unavailable.
 
-import { usernameOf, type WsFedLogin } from '../packages/wsfed-caep-nodejs/src/index.ts';
+import { usernameOf, type Decision, type WsFedLogin } from '../packages/wsfed-caep-nodejs/src/index.ts';
 
 export interface PageAccess {
   action: string;
@@ -12,11 +12,8 @@ export interface PageAccess {
   resourceId: string;
 }
 
-export interface PageDecision {
-  kind: string;
-  why(): string;
-  isPermit(): boolean;
-}
+/** What a page reads of the package's Decision. */
+export type PageDecision = Pick<Decision, 'kind' | 'why' | 'isPermit'>;
 
 export const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -40,14 +37,14 @@ export function decisionPage(access: PageAccess, decision: PageDecision): string
       heading = 'Allowed';
       detail = 'The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.';
     }
-  } else if (decision.kind === 'deny') {
+  } else if (decision.kind === 'Deny') {
     heading = 'Not allowed';
     detail = access.resourceType === 'order'
-      ? `The PEP denied <code>${esc(access.action)}</code> on order ${esc(access.resourceId)}: ${esc(decision.why())}`
-      : `The PEP denied it: ${esc(decision.why())}`;
+      ? `The PEP denied <code>${esc(access.action)}</code> on order ${esc(access.resourceId)}: ${esc(decision.why)}`
+      : `The PEP denied it: ${esc(decision.why)}`;
   } else {
     heading = 'No decision';
-    detail = `The PEP could not decide: ${esc(decision.why())}`;
+    detail = `The PEP could not decide: ${esc(decision.why)}`;
   }
   return `<h1>${esc(heading)}</h1><p>${detail}</p>`;
 }
@@ -78,7 +75,7 @@ export async function protectedAnswer(
     decision = await decide();
   } catch (err) {
     log(err);
-    const failed: PageDecision = { kind: 'unavailable', why: () => FAILED_DECISION, isPermit: () => false };
+    const failed: PageDecision = { kind: 'Unavailable', why: FAILED_DECISION, isPermit: () => false };
     return { status: 403, title: 'Not allowed', html: decisionPage(access, failed) };
   }
   const permitted = decision.isPermit();
@@ -111,4 +108,16 @@ export function userMenu(login: WsFedLogin): string {
   }
   const shown = esc(name);
   return `<details class="acct-menu"><summary aria-label="Account menu"><span class="avatar" aria-hidden="true">${esc(initial)}</span><span class="menu-name" title="${shown}">${shown}</span><span class="caret" aria-hidden="true">▾</span></summary><div class="menu" role="menu"><p class="menu-head">Signed in</p><a class="menu-row" role="menuitem" href="/login?add=1">Sign in with another account</a><p class="muted small menu-note">The identity provider asks who you are, even if it already knows (<code>wfresh=0</code>).</p><form method="post" action="/logout"><button class="menu-row" type="submit" role="menuitem">Sign out ${shown}</button></form></div></details>`;
+}
+
+/** What the catch-all shows for an error nothing else handled. The error itself goes to the log. */
+export const INTERNAL_ERROR = 'The application could not handle this request. The reason is in its log.';
+
+/**
+ * The page for an error nothing else handled: 500 with a fixed message. The error is logged, never
+ * shown, because its message can carry internals (paths, configuration, a peer's answer).
+ */
+export function internalErrorPage(err: unknown, log: (err: unknown) => void): { status: number; title: string; html: string } {
+  log(err);
+  return { status: 500, title: 'Error', html: `<h1>Something went wrong</h1><p class="problem">${esc(INTERNAL_ERROR)}</p><p><a href="/">Home</a></p>` };
 }

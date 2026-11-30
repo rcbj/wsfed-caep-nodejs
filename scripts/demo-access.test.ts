@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT
 // The protected pages, rendered without starting the demo server.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { decisionPage, pepStatusAnswer, protectedAnswer, siteNav, userMenu, type PageDecision } from '../demo/access.ts';
+import { decisionPage, INTERNAL_ERROR, internalErrorPage, pepStatusAnswer, protectedAnswer, siteNav, userMenu, type PageDecision } from '../demo/access.ts';
 import type { WsFedLogin } from '../packages/wsfed-caep-nodejs/src/index.ts';
 
 const login = {
@@ -11,8 +12,8 @@ const login = {
   attributes: { username: ['ada'] },
 } as WsFedLogin;
 
-function decision(kind: 'permit' | 'deny' | 'unavailable', why: string): PageDecision {
-  return { kind, why: () => why, isPermit: () => kind === 'permit' };
+function decision(kind: 'Permit' | 'Deny' | 'Unavailable', why: string): PageDecision {
+  return { kind, why, isPermit: () => kind === 'Permit' };
 }
 
 describe('demo access pages', () => {
@@ -31,21 +32,21 @@ describe('demo access pages', () => {
 
   it('is 200 wording only for a permit, and 403 wording for a deny', () => {
     const order = { action: 'read', resourceType: 'order', resourceId: '42' };
-    const permitted = decisionPage(order, decision('permit', 'ok'));
+    const permitted = decisionPage(order, decision('Permit', 'ok'));
     assert.match(permitted, /<h1>Order 42<\/h1>/);
     assert.match(permitted, /permitted/);
-    const denied = decisionPage(order, decision('deny', 'no acr'));
+    const denied = decisionPage(order, decision('Deny', 'no acr'));
     assert.match(denied, /<h1>Not allowed<\/h1>/);
     assert.match(denied, /The PEP denied/);
     assert.doesNotMatch(denied, /could not decide/);
     const attribute = decisionPage(
       { action: 'read', resourceType: 'attribute-protected', resourceId: 'attr1' },
-      decision('permit', 'ok'),
+      decision('Permit', 'ok'),
     );
     assert.match(attribute, /<h1>Allowed<\/h1>/);
     assert.match(attribute, /attr1/);
     assert.match(attribute, /abc123/);
-    const unavailable = decisionPage(order, decision('unavailable', 'no policy'));
+    const unavailable = decisionPage(order, decision('Unavailable', 'no policy'));
     assert.match(unavailable, /<h1>No decision<\/h1>/);
     assert.match(unavailable, /could not decide/);
   });
@@ -69,13 +70,13 @@ describe('a protected route that cannot decide', () => {
   });
 
   it('is the decision\'s own status otherwise: 200 only for a permit', async () => {
-    const permit = await protectedAnswer(order, async () => ({ ...decision('permit', 'ok'), httpStatus: () => 200 }), () => undefined);
+    const permit = await protectedAnswer(order, async () => ({ ...decision('Permit', 'ok'), httpStatus: () => 200 }), () => undefined);
     assert.equal(permit.status, 200);
     assert.equal(permit.title, 'Allowed');
-    const deny = await protectedAnswer(order, async () => ({ ...decision('deny', 'no acr'), httpStatus: () => 403 }), () => undefined);
+    const deny = await protectedAnswer(order, async () => ({ ...decision('Deny', 'no acr'), httpStatus: () => 403 }), () => undefined);
     assert.equal(deny.status, 403);
     assert.match(deny.html, /The PEP denied/);
-    const unavailable = await protectedAnswer(order, async () => ({ ...decision('unavailable', 'no policy'), httpStatus: () => 403 }), () => undefined);
+    const unavailable = await protectedAnswer(order, async () => ({ ...decision('Unavailable', 'no policy'), httpStatus: () => 403 }), () => undefined);
     assert.equal(unavailable.status, 403);
     assert.match(unavailable.html, /<h1>No decision<\/h1>/);
   });
@@ -100,5 +101,24 @@ describe('the PEP status route', () => {
     assert.deepEqual(JSON.parse(answer.body), { name: 'pep', mode: 'local' });
     const none = await pepStatusAnswer(true, async () => undefined);
     assert.deepEqual(JSON.parse(none.body), { configured: false });
+  });
+});
+
+describe('the catch-all error page', () => {
+  it('is 500 with a fixed message, and the error goes to the log only', () => {
+    const logged: unknown[] = [];
+    const err = new Error('ENOENT: /etc/secret/rp.key');
+    const answer = internalErrorPage(err, (e) => logged.push(e));
+    assert.equal(answer.status, 500);
+    assert.deepEqual(logged, [err]);
+    for (const leaked of ['ENOENT', '/etc/secret', 'rp.key']) assert.equal(answer.html.includes(leaked), false, leaked);
+    assert.ok(answer.html.includes(INTERNAL_ERROR));
+  });
+
+  it('is what the demo server catch-all answers, and the server shows no error message', () => {
+    const source = readFileSync(new URL('../demo/server.ts', import.meta.url), 'utf8');
+    const catchAll = source.slice(source.indexOf('http.createServer('));
+    assert.match(catchAll, /internalErrorPage\(err,/);
+    assert.doesNotMatch(catchAll.slice(0, catchAll.indexOf('function shutdown')), /err\.message/);
   });
 });

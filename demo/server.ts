@@ -57,7 +57,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EVENT, RelyingParty, SignalsReceiver, WsFedError, ssfTlsClient, statusMap, usernameOf, type AccessRequest, type SignalEvent, type WsFedLogin } from 'wsfed-caep-nodejs';
-import { pepStatusAnswer, protectedAnswer, siteNav, userMenu } from './access.ts';
+import { internalErrorPage, pepStatusAnswer, protectedAnswer, siteNav, userMenu } from './access.ts';
 import { onPort } from '../scripts/redirects.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -803,9 +803,10 @@ async function enforce(req: IncomingMessage, res: ServerResponse, access: Access
 }
 
 const server = http.createServer((req, res) => {
-  handle(req, res).catch((err: Error) => {
-    console.error(err);
-    if (!res.headersSent) send(res, 500, page('Error', `<h1>Something went wrong</h1><p class="problem">${esc(err.message)}</p><p><a href="/">Home</a></p>`));
+  handle(req, res).catch((err: unknown) => {
+    // A fixed message: the error's own text can carry internals, so it goes to the log only.
+    const answer = internalErrorPage(err, (e) => console.error(e));
+    if (!res.headersSent) send(res, answer.status, page(answer.title, answer.html));
     else res.end();
   });
 });
