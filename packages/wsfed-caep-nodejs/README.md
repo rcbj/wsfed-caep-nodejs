@@ -171,7 +171,7 @@ Make one `RelyingParty` and one `SignalsReceiver` when the application starts, a
 - **`MemorySessionIndex` and `MemoryReplayCache`** are one process's memory, safe under concurrent use within that process. Several processes need one shared index and replay cache (a table, Redis); a `SessionIndex` of your own is called concurrently and must tolerate it.
 - **Per browser, never shared:** the `WsFedLogin` a sign-in resolves to, and the request `id` kept until the browser returns. Keep each in that browser's own session; never in a process-wide "current user".
 
-The tests named `concurrency:` hold these, and the demo's: many people signing in at once in separate browsers, one assertion presented many times at once, the stores under concurrent use, a session-revoked event about one person leaving another signed in, and the receiver's start, stop and subject calls.
+The tests named `concurrency:` hold these, and the demo's: many people signing in at once in separate browsers, two sign-ins finishing at once in one browser (both kept when it already has an account; one kept and nothing left of the other when it has none), account sets that never join across browsers, one assertion presented many times at once, the stores under concurrent use, a session-revoked event about one person leaving another signed in, and the receiver's start, stop and subject calls.
 
 ## Errors
 
