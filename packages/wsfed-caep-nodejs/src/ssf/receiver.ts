@@ -169,7 +169,6 @@ export class SignalsReceiver {
       }
     }
     this.#o = {
-      eventsRequested: requested,
       endOn: DEFAULT_ENDING_EVENTS,
       sessionIndex: options.sessionIndex ?? new MemorySessionIndex(),
       pollIntervalMs: 5000,

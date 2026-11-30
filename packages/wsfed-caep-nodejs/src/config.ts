@@ -112,8 +112,9 @@ export interface ResolvedConfig {
 export function ssfTlsClient(config: ResolvedConfig): { cert: string; key: string } | undefined {
   if (config.ssfClientCertificate && config.ssfClientKey) return { cert: config.ssfClientCertificate, key: config.ssfClientKey };
   if (config.certificate && config.privateKey) {
-    const key = config.privateKey.export({ type: 'pkcs8', format: 'pem' });
-    return { cert: config.certificate.toString(), key: typeof key === 'string' ? key : key.toString() };
+    const exported: string | NodeJS.ArrayBufferView = config.privateKey.export({ type: 'pkcs8', format: 'pem' });
+    const key = typeof exported === 'string' ? exported : Buffer.from(exported).toString('utf8');
+    return { cert: config.certificate.toString(), key };
   }
   return undefined;
 }
