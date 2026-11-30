@@ -60,7 +60,7 @@ docker build --target test .
 
 `--pep` (or `LIVE_PEP=1`) configures with `--pep central`, writes `demo/wsfed.pep-local.json`, mounts `pep-key.pem`, and checks central against local: both protected pages, then a policy change that arrives as `pep-policies-changed` (`via` is `event`). The result adds `pep.central` and `pep.local`. `scripts/live_ui.py` uses 18561 and 18661. `scripts/live_authzen.py` uses 18571 and 18671 and does not start iya-sts when this repository has no AuthZEN table.
 
-iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. The CAEP session-revoked subject names the sign-on session, so the index finds nobody. The demo ends its one session from the event handler, as the Java demo does in `Demo.java`.
+iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. The CAEP session-revoked subject names the sign-on session, so the index finds nobody. The demo's event handler then ends the local sessions of the person the event names (its subject, else its email), and nobody else's. An event about a person who is not signed in to the demo ends nothing.
 
 It never binds host port 3000, 8081, or 18481 to 18495. [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) runs the unit image and then the live script at 06:07 UTC (`7 6 * * *`), and on `workflow_dispatch`. Push and pull-request CI stays in `tests.yml`.
 

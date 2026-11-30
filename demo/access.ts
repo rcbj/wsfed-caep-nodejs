@@ -17,9 +17,14 @@ export type PageDecision = Pick<Decision, 'kind' | 'why' | 'isPermit'>;
 
 export const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-/** The top bar. The browser check clicks Order 42 and Attribute-protected by this accessible name. */
-export function siteNav(): string {
-  return `<nav class="site-nav"><a href="/">Home</a> <a href="/orders/42">Order 42</a> <a href="/attribute-protected">Attribute-protected</a></nav>`;
+/**
+ * The top bar. The browser check clicks Order 42 and Attribute-protected by this accessible name. On an
+ * account's own page (`base` is `/u/<a>`) the links are that account's, so a tab decides for the person
+ * it shows, not for whoever signed in first.
+ */
+export function siteNav(base = ''): string {
+  const b = esc(base);
+  return `<nav class="site-nav"><a href="/">Home</a> <a href="${b}/orders/42">Order 42</a> <a href="${b}/attribute-protected">Attribute-protected</a></nav>`;
 }
 
 /**

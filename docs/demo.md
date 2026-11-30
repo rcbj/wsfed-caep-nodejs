@@ -40,6 +40,9 @@ One browser can hold several signed-in people. The account bar at the top of a s
 - **How the browser holds them.** One cookie, `aset`, names an *account set* kept on the server. Each person in it is a session of their own: their own sign-in, claims, CAEP and RISC events, and live event channel.
 - **iya-sts must allow it.** With `authn.multipleAccounts` off, signing a second person in ends the first person's iya-sts session, and its CAEP `session-revoked` ends that person's account here too. The setup script turns the setting on.
 - **Events stay with their person.** An event about one person reaches only that person's session and tabs.
+- **Two sign-ins at once.** Two tabs that each started **Add another account** can finish in either order, or at the same moment, and both people end up signed in: each sign-in clears only its own outstanding request, and joins the account set the other has just made.
+- **Protected pages are per account.** `/u/<account>/attribute-protected` and `/u/<account>/orders/<id>` decide for that account, and the top bar on an account's page links them. The top-level `/attribute-protected` and `/orders/<id>` decide only when the browser holds one account; with several they answer 300 with a link per account, rather than decide for whoever signed in first.
+- **Several browsers at once.** The demo serves every browser concurrently, and keeps nothing about a person in a process-wide variable: each person's state is their own session.
 
 ## Shared Signals: signed out by the identity provider
 
@@ -51,7 +54,7 @@ The page doesn't reload. `GET /u/<a>/events` is a Server-Sent Events stream that
 
 Sign in, then do one of these at iya-sts and watch the demo's tab:
 
-- **Sign out** of iya-sts, or end the session on **Monitoring → Sessions**: CAEP `session-revoked` names that IdP session (the assertion's `SessionIndex`), and the demo session started from it ends.
+- **Sign out** of iya-sts, or end the session on **Monitoring → Sessions**: CAEP `session-revoked` names that IdP session (the assertion's `SessionIndex`), and the demo session started from it ends. iya-sts names its sign-on session rather than the assertion's `SessionIndex`, so the demo then ends the sessions of the person the event names, and nobody else's.
 - **Disable** the user on their **Directory → Users** page: RISC `account-disabled` ends every demo session of that person.
 - **Change the user's password**: CAEP `credential-change` is listed on the page, and ends nothing (`endOn` decides which events end sessions).
 

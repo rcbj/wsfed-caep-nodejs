@@ -71,6 +71,12 @@ export interface AssertionOptions {
   bareConfirmation?: boolean;
   /** Leave NotOnOrAfter off the Conditions. */
   noConditionsExpiry?: boolean;
+  /** The person's subject (the nameidentifier claim). Default `urn:uuid:alice`. */
+  person?: string;
+  /** The person's email address. Default `alice@example.com`. */
+  email?: string;
+  /** A `username` claim, when given. */
+  username?: string;
 }
 
 const CLAIMS = 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims';
@@ -87,8 +93,9 @@ export function assertionXml(o: AssertionOptions = {}): { xml: string; id: strin
       ? '<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"/></saml:Subject>'
       : `<saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData${recipient} NotOnOrAfter="${iso(o.notOnOrAfterMs ?? 300_000)}"${irt}/></saml:SubjectConfirmation></saml:Subject>`)
     + `<saml:Conditions NotBefore="${iso(-5000)}"${o.noConditionsExpiry ? '' : ` NotOnOrAfter="${iso(o.notOnOrAfterMs ?? 300_000)}"`}><saml:AudienceRestriction><saml:Audience>${o.audience ?? REALM}</saml:Audience></saml:AudienceRestriction></saml:Conditions>`
-    + `<saml:AttributeStatement><saml:Attribute Name="${CLAIMS}/nameidentifier"><saml:AttributeValue>urn:uuid:alice</saml:AttributeValue></saml:Attribute>`
-    + `<saml:Attribute Name="${CLAIMS}/emailaddress" FriendlyName="mail"><saml:AttributeValue>alice@example.com</saml:AttributeValue></saml:Attribute>`
+    + `<saml:AttributeStatement><saml:Attribute Name="${CLAIMS}/nameidentifier"><saml:AttributeValue>${o.person ?? 'urn:uuid:alice'}</saml:AttributeValue></saml:Attribute>`
+    + `<saml:Attribute Name="${CLAIMS}/emailaddress" FriendlyName="mail"><saml:AttributeValue>${o.email ?? 'alice@example.com'}</saml:AttributeValue></saml:Attribute>`
+    + (o.username ? `<saml:Attribute Name="username"><saml:AttributeValue>${o.username}</saml:AttributeValue></saml:Attribute>` : '')
     + `<saml:Attribute Name="http://schemas.microsoft.com/ws/2008/06/identity/claims/role"><saml:AttributeValue>staff</saml:AttributeValue><saml:AttributeValue>admins</saml:AttributeValue></saml:Attribute>${o.extraAttributes ?? ''}</saml:AttributeStatement>`
     + `<saml:AuthnStatement AuthnInstant="${iso(-1000)}" SessionIndex="${o.sessionIndex ?? '_session1'}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>`
     + '</saml:Assertion>';

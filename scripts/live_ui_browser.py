@@ -20,6 +20,7 @@ and the JSON result.
 
 import json
 import os
+import re
 import sys
 import traceback
 
@@ -86,7 +87,9 @@ def by_url(page, who, path, want, want_heading):
 
 
 def by_link(page, who, label, path, want, want_heading):
-    with page.expect_navigation(url=DEMO + path, timeout=TIMEOUT_MS) as navigation:
+    # On an account's page the top bar links that account's own copy, /u/<account><path>.
+    target = re.compile(re.escape(DEMO) + r"(/u/[A-Za-z0-9_-]+)?" + re.escape(path) + r"$")
+    with page.expect_navigation(url=target, timeout=TIMEOUT_MS) as navigation:
         page.locator("nav.site-nav a", has_text=label).click()
     status = navigation.value.status
     check(who, f"GET {path} (top-bar link '{label}') status", want, status)
