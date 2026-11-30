@@ -5,12 +5,23 @@
 // `iya-pep` package. This file only wires it in: the `pep` section's defaults, a key that is not
 // one this library already uses, and a validated sign-in as the PEP's subject. The package is
 // imported only when a configuration has a `pep` section, so a relying party without one never
-// loads it.
+// loads it. It is an OPTIONAL peer dependency pinned to a commit (IYA_PEP_SPEC), as the Rust
+// library's `pep` feature is optional and pinned: without it installed the library works, and a
+// `pep` section is refused at load. The decision is the package's own `Decision`, re-exported as a
+// type only, so nothing here loads the package before a `pep` section asks for it.
 
 import { createHash, createPrivateKey, type KeyObject } from 'node:crypto';
+import type * as IyaPep from 'iya-pep';
+import type { Decision } from 'iya-pep';
 import type { ResolvedConfig } from './config.ts';
 import { WsFedError } from './errors.ts';
 import type { WsFedLogin } from './token.ts';
+
+/** The commit of iya-pep this library is built and tested with; package.json's peer dependency names it. */
+export const IYA_PEP_SPEC = 'github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34';
+
+/** The refusal of a `pep` section when the package is not installed. */
+export const NOT_INSTALLED = `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install ${IYA_PEP_SPEC}`;
 
 /** The event a local PEP, or a central one with a Permit cache, asks the stream for. */
 export const POLICIES_CHANGED_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
@@ -26,7 +37,7 @@ export const AUTHENTICATION_METHOD_CLAIM = 'http://schemas.microsoft.com/ws/2008
 /** What the receiver tells the PEP about its stream. */
 export type EventStreamState = 'none' | 'requested' | 'excluded' | 'down';
 
-/** One access, as `decide` takes it. */
+/** One access, as `decide` takes it. The names are the AuthZEN ones, in camelCase. */
 export interface AccessRequest {
   /** `read`, `write`, or whatever the policy's action id is. */
   action: string;
@@ -34,28 +45,28 @@ export interface AccessRequest {
   resourceType: string;
   /** The resource id, e.g. `42`. */
   resourceId: string;
+  /** The AuthZEN action's properties. */
+  actionProperties?: Record<string, unknown>;
+  /** The AuthZEN resource's properties. */
+  resourceProperties?: Record<string, unknown>;
+  /** Further AuthZEN context. The package overwrites `application` and `supported_obligations`. */
+  context?: Record<string, unknown>;
 }
 
 /**
- * A decision. A Permit is the only yes. A Deny and an Unavailable are both a no.
- * `httpStatus()` is 200 for a Permit and 403 for everything else.
+ * The decision: the iya-pep package's `Decision`. `kind` is `Permit`, `Deny` or `Unavailable`, and
+ * `httpStatus()` is 200 only for a Permit. `PepDecision` is the name this library used before.
  */
-export interface PepDecision {
-  readonly kind: 'permit' | 'deny' | 'unavailable';
-  why(): string;
-  isPermit(): boolean;
-  httpStatus(): number;
-  obligations(): readonly unknown[];
-  advice(): readonly unknown[];
-}
+export type { Decision };
+export type PepDecision = Decision;
 
-/** The slice of `iya-pep` this library calls. A test can pass the same shape. */
+/** The slice of `iya-pep`'s `Pep` this library calls. A test can pass the same shape. */
 export interface PolicyPep {
   keyThumbprint(): string;
   config(): PepView;
   start(): void | Promise<void>;
   stop(): void | Promise<void>;
-  decide(subject: unknown, access: unknown): unknown | Promise<unknown>;
+  decide(subject: unknown, access: unknown): Decision | Promise<Decision>;
   onPolicyEvent(payload: unknown): void;
   setEventStream(state: EventStreamState): void;
   status(): unknown;
@@ -65,68 +76,45 @@ export interface PolicyPep {
 export interface PepView {
   mode?: unknown;
   permitCacheMs?: number;
-  permit_cache_ms?: number;
   application?: string;
 }
 
-function decision(kind: PepDecision['kind'], why: string, obligations: readonly unknown[] = [], advice: readonly unknown[] = []): PepDecision {
-  return {
+/**
+ * A decision of the package's shape, for the one case the package cannot make it: no `pep` section
+ * is configured and iya-pep is not installed.
+ */
+function standIn(kind: 'Deny' | 'Unavailable', why: string): Decision {
+  return Object.freeze({
     kind,
-    why: () => why,
-    isPermit: () => kind === 'permit',
-    httpStatus: () => (kind === 'permit' ? 200 : 403),
-    obligations: () => obligations,
-    advice: () => advice,
-  };
+    why,
+    obligations: [],
+    advice: [],
+    isPermit: () => false,
+    httpStatus: () => 403,
+  }) as unknown as Decision;
 }
 
-/** A Deny that did not ask the engine. */
-export function deny(why: string): PepDecision {
-  return decision('deny', why);
-}
-
-/** No decision could be made. Fail closed. */
-export function unavailable(why: string): PepDecision {
-  return decision('unavailable', why);
-}
-
-/** A Permit. Tests use it to pin `httpStatus()` at 200 only for this kind. */
-export function permit(obligations: readonly unknown[] = [], advice: readonly unknown[] = []): PepDecision {
-  return decision('permit', '', obligations, advice);
-}
-
-function kindOf(raw: unknown): PepDecision['kind'] {
-  if (!raw || typeof raw !== 'object') return 'unavailable';
-  const value = raw as { kind?: unknown; isPermit?: () => boolean };
-  const named = typeof value.kind === 'function' ? (value.kind as () => unknown)() : value.kind;
-  const text = String(named ?? '').toLowerCase();
-  if (text === 'permit' || text.endsWith('.permit')) return 'permit';
-  if (text === 'deny' || text.endsWith('.deny')) return 'deny';
-  if (text === 'unavailable' || text.endsWith('.unavailable')) return 'unavailable';
-  if (typeof value.isPermit === 'function' && value.isPermit()) return 'permit';
-  return 'unavailable';
-}
-
-/** An engine decision, or one of ours, with `httpStatus()` 200 only for a Permit. */
-export function asDecision(raw: unknown): PepDecision {
-  if (raw && typeof raw === 'object' && typeof (raw as PepDecision).httpStatus === 'function' && typeof (raw as PepDecision).kind === 'string') {
-    const own = raw as PepDecision;
-    if (own.kind === 'permit' || own.kind === 'deny' || own.kind === 'unavailable') return own;
+async function decisionClass(): Promise<typeof IyaPep.Decision | undefined> {
+  try {
+    return (await loadPep()).Decision;
+  } catch {
+    return undefined;
   }
-  const kind = kindOf(raw);
-  const why = raw && typeof raw === 'object' && typeof (raw as { why?: unknown }).why === 'function'
-    ? String((raw as { why: () => unknown }).why() ?? '')
-    : raw && typeof raw === 'object' && typeof (raw as { why?: unknown }).why === 'string' ? (raw as { why: string }).why : '';
-  const list = (name: string) => {
-    if (!raw || typeof raw !== 'object') return [];
-    const value = (raw as Record<string, unknown>)[name];
-    if (typeof value === 'function') {
-      const called = (value as () => unknown)();
-      return Array.isArray(called) ? called : [];
-    }
-    return Array.isArray(value) ? value : [];
-  };
-  return decision(kind, why, list('obligations'), list('advice'));
+}
+
+/** A Deny that did not ask the engine: the package's `Decision.deny`. */
+export async function deny(why: string): Promise<Decision> {
+  return (await decisionClass())?.deny(why) ?? standIn('Deny', why);
+}
+
+/** No decision could be made. Fail closed: the package's `Decision.unavailable`. */
+export async function unavailable(why: string): Promise<Decision> {
+  return (await decisionClass())?.unavailable(why) ?? standIn('Unavailable', why);
+}
+
+/** A Permit, the package's `Decision.permit`. Needs the package; tests pin `httpStatus()` 200 with it. */
+export async function permit(obligations: IyaPep.Obligation[] = [], advice: IyaPep.Obligation[] = []): Promise<Decision> {
+  return (await loadPep()).Decision.permit(obligations, advice);
 }
 
 /** The RFC 7638 JWK thumbprint of a private key's public half, or undefined for a key the PEP cannot use. */
@@ -157,11 +145,8 @@ export function pemThumbprint(pem: string): string | undefined {
 /** Whether a receiver given this PEP asks for `pep-policies-changed`. */
 export function wantsEvents(pep: { config(): PepView }): boolean {
   const section = pep.config() ?? {};
-  const modeValue = section.mode;
-  const mode = String(modeValue && typeof modeValue === 'object' && typeof (modeValue as { asString?: () => unknown }).asString === 'function'
-    ? (modeValue as { asString: () => unknown }).asString()
-    : modeValue ?? '').toLowerCase();
-  const cache = Number(section.permitCacheMs ?? section.permit_cache_ms ?? 0);
+  const mode = String(section.mode ?? '').toLowerCase();
+  const cache = Number(section.permitCacheMs ?? 0);
   return mode === 'local' || (Number.isFinite(cache) && cache > 0);
 }
 
@@ -238,53 +223,32 @@ export function pepSection(config: ResolvedConfig): Record<string, unknown> | un
   return section;
 }
 
-type FromJson = (section: unknown, defaultPdpUrl: string, defaultApplication: string) => unknown;
-type UserFn = (id: string, properties: Record<string, unknown>) => unknown;
-type AccessFn = (action: string, resourceType: string, resourceId: string) => unknown;
-
-/**
- * The package exports `create` / `Pep.create`, `fromJson`, `user` and `access`.
- * `PepConfig.fromJson`, `Subject.user` and `Access.of` are the same calls under the earlier names.
- */
-interface PepModule {
-  Pep?: { create?: (config: unknown) => unknown };
-  create?: (config: unknown) => unknown;
-  PepConfig?: { fromJson?: FromJson };
-  fromJson?: FromJson;
-  Subject?: { user?: UserFn };
-  user?: UserFn;
-  Access?: { of?: AccessFn };
-  access?: AccessFn;
-}
-
-function fromJsonOf(engine: PepModule): FromJson | undefined {
-  const named = engine.PepConfig?.fromJson ?? engine.fromJson;
-  return typeof named === 'function' ? named : undefined;
-}
-
-function createOf(engine: PepModule): ((config: unknown) => unknown) | undefined {
-  const named = engine.Pep?.create ?? engine.create;
-  return typeof named === 'function' ? named : undefined;
-}
+/** The package, as this file calls it. */
+type PepModule = typeof IyaPep;
 
 let loaded: Promise<PepModule> | undefined;
 
-/** The `iya-pep` package, loaded once. Throws a config error when it cannot be fetched or has no engine. */
+/**
+ * The `iya-pep` package, loaded once. Throws a config error naming how to install it when it is
+ * not installed, and a config error when it cannot be loaded.
+ */
 export function loadPep(): Promise<PepModule> {
-  // A non-literal specifier: tsc does not resolve iya-pep, so this library builds where the package
-  // has no compiled types (the demo image installs it with --ignore-scripts, which skips its
-  // `prepare`). PepModule above is the slice this file calls. The import runs only for a pep section.
+  // A non-literal specifier, so the import is the runtime's and nothing resolves it at load. The
+  // import runs only for a pep section (or a decision made without a PEP, which falls back).
   const specifier = 'iya-pep';
-  loaded ??= import(specifier).then((mod) => {
-    const engine = mod as PepModule;
-    if (!createOf(engine) || !fromJsonOf(engine)) {
-      throw new WsFedError('config', 'iya-pep is installed but does not export Pep.create and PepConfig.fromJson');
+  loaded ??= (import(specifier) as Promise<PepModule>).then((engine) => {
+    if (typeof engine.create !== 'function' || typeof engine.fromJson !== 'function' || typeof engine.Decision !== 'function') {
+      throw new WsFedError('config', 'iya-pep is installed but does not export create, fromJson and Decision');
     }
     return engine;
   }).catch((err: unknown) => {
     loaded = undefined;
     if (err instanceof WsFedError) throw err;
-    throw new WsFedError('config', 'iya-pep could not be loaded; the pep section needs the iya-pep package (github:rcbj/iya-pep-nodejs#develop)', { cause: err });
+    const code = (err as { code?: unknown } | undefined)?.code;
+    if (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND') {
+      throw new WsFedError('config', NOT_INSTALLED, { cause: err });
+    }
+    throw new WsFedError('config', `iya-pep could not be loaded: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   });
   return loaded;
 }
@@ -294,32 +258,17 @@ function detail(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function call(target: unknown, names: readonly string[], args: readonly unknown[]): unknown {
-  if (!target || typeof target !== 'object') return undefined;
-  const record = target as Record<string, unknown>;
-  for (const name of names) {
-    if (typeof record[name] === 'function') return (record[name] as (...xs: unknown[]) => unknown)(...args);
-  }
-  return undefined;
-}
-
-/** `config()` on the wrapper. The package keeps the configuration on the object; a test double may use a method. */
-function configView(raw: object): PepView {
-  const value = (raw as { config?: unknown }).config;
-  const called = typeof value === 'function' ? (value as () => unknown)() : value;
-  return called && typeof called === 'object' ? called as PepView : {};
-}
-
-function wrap(raw: object): PolicyPep {
+/** The library's view of the package's `Pep`. `config` is a field there, a method here. */
+function wrap(raw: IyaPep.Pep): PolicyPep {
   return {
-    keyThumbprint: () => String(call(raw, ['keyThumbprint', 'key_thumbprint'], []) ?? ''),
-    config: () => configView(raw),
-    start: () => call(raw, ['start'], []) as void | Promise<void>,
-    stop: () => call(raw, ['stop'], []) as void | Promise<void>,
-    decide: (subject, access) => call(raw, ['decide'], [subject, access]),
-    onPolicyEvent: (payload) => { call(raw, ['onPolicyEvent', 'on_policy_event'], [payload]); },
-    setEventStream: (state) => { call(raw, ['setEventStream', 'set_event_stream'], [state]); },
-    status: () => call(raw, ['status'], []),
+    keyThumbprint: () => raw.keyThumbprint(),
+    config: () => raw.config,
+    start: () => raw.start(),
+    stop: () => raw.stop(),
+    decide: (subject, access) => raw.decide(subject as IyaPep.Subject, access as IyaPep.Access),
+    onPolicyEvent: (payload) => { raw.onPolicyEvent(payload as Parameters<IyaPep.Pep['onPolicyEvent']>[0]); },
+    setEventStream: (state) => { raw.setEventStream(state); },
+    status: () => raw.status(),
   };
 }
 
@@ -334,17 +283,16 @@ export async function buildPep(config: ResolvedConfig, issuer: string): Promise<
   const engine = await loadPep();
   let pepConfig: unknown;
   try {
-    pepConfig = fromJsonOf(engine)!(section, issuer, config.realm);
+    pepConfig = engine.fromJson(section as Parameters<PepModule['fromJson']>[0], issuer, config.realm);
   } catch (err) {
     throw new WsFedError('config', detail(err), { cause: err });
   }
-  let created: unknown;
+  let created: IyaPep.Pep;
   try {
-    created = await createOf(engine)!(pepConfig);
+    created = engine.create(pepConfig as IyaPep.PepConfig);
   } catch (err) {
     throw new WsFedError('config', detail(err), { cause: err });
   }
-  if (!created || typeof created !== 'object') throw new WsFedError('config', 'iya-pep Pep.create did not return a PEP');
   const pep = wrap(created);
   if (config.privateKey) {
     const thumbprint = jwkThumbprint(config.privateKey);
@@ -358,17 +306,25 @@ export async function buildPep(config: ResolvedConfig, issuer: string): Promise<
   return pep;
 }
 
+/** The package's Access for a request: every AuthZEN member, the properties and context copied. */
+export function accessOf(engine: PepModule, request: AccessRequest): IyaPep.Access {
+  const access = engine.access(request.action, request.resourceType, request.resourceId);
+  if (request.actionProperties) access.actionProperties = { ...request.actionProperties } as IyaPep.Access['actionProperties'];
+  if (request.resourceProperties) access.resourceProperties = { ...request.resourceProperties } as IyaPep.Access['resourceProperties'];
+  if (request.context) access.context = { ...request.context } as IyaPep.Access['context'];
+  return access;
+}
+
 /** Asks the PEP, or answers Unavailable when none is configured. Never throws. */
-export async function ask(pep: PolicyPep | undefined, login: WsFedLogin, access: AccessRequest): Promise<PepDecision> {
+export async function ask(pep: PolicyPep | undefined, login: WsFedLogin, access: AccessRequest): Promise<Decision> {
   if (!pep) return unavailable('no pep section is configured');
   try {
-    const engine = (pep as PolicyPep & { engine?: PepModule }).engine;
+    const engine = (pep as PolicyPep & { engine?: PepModule }).engine ?? await loadPep();
     const subject = subjectOf(login);
-    const user = engine?.Subject?.user ?? engine?.user;
-    const accessOf = engine?.Access?.of ?? engine?.access;
-    const handedSubject = typeof user === 'function' ? user(subject.id, subject.properties) : subject;
-    const handedAccess = typeof accessOf === 'function' ? accessOf(access.action, access.resourceType, access.resourceId) : access;
-    return asDecision(await pep.decide(handedSubject, handedAccess));
+    const handedSubject = engine.user(subject.id, subject.properties as IyaPep.Subject['properties']);
+    const decided = await pep.decide(handedSubject, accessOf(engine, access));
+    // The package's decide never throws and always answers a Decision. Anything else is a fault.
+    return decided instanceof engine.Decision ? decided : engine.Decision.unavailable('the PEP gave no decision');
   } catch (err) {
     return unavailable(err instanceof Error && err.message ? err.message : 'the decision failed');
   }
@@ -381,11 +337,7 @@ const STATUS_FIELDS = [
 ] as const;
 
 function statusValue(status: Record<string, unknown>, name: string): unknown {
-  const value = status[name];
-  if (value && typeof value === 'object' && typeof (value as { asString?: () => unknown }).asString === 'function') {
-    return (value as { asString: () => unknown }).asString();
-  }
-  return value ?? null;
+  return status[name] ?? null;
 }
 
 /** `pep.status()` as a map a health page can write. It holds no secret. */

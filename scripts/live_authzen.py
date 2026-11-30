@@ -38,7 +38,7 @@ def main():
     if not PACKAGE.is_dir():
         print(json.dumps({
             "ok": True,
-            "skipped": "iya-pep is not installed (github:rcbj/iya-pep-nodejs#develop)",
+            "skipped": "iya-pep, the optional peer dependency, is not installed (the commit packages/wsfed-caep-nodejs/package.json pins)",
         }))
         return 0
     print(json.dumps({

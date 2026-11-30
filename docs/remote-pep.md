@@ -56,11 +56,26 @@ Only an application that already restricts `ssfAllowedEvents` needs `urn:iya:sts
 
 ## Dependency
 
+The PEP is optional, as it is in the Rust library (its `pep` feature). `iya-pep` is an **optional peer dependency** of `wsfed-caep-nodejs`, pinned to one commit, never a branch:
+
 ```json
-"iya-pep": "github:rcbj/iya-pep-nodejs#develop"
+"peerDependencies": { "iya-pep": "github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34" },
+"peerDependenciesMeta": { "iya-pep": { "optional": true } }
 ```
 
-That is a normal dependency of `wsfed-caep-nodejs`, next to `xml-crypto` and `@xmldom/xmldom`. There is no feature flag and the engine is not vendored. `local` is the default when `pep.mode` is omitted. A relying party with no `pep` section never loads the package. If the section is present and the package cannot be loaded, configuration fails with `iya-pep could not be loaded; the pep section needs the iya-pep package (github:rcbj/iya-pep-nodejs#develop)`.
+npm does not install an optional peer, so a relying party without a PEP fetches nothing from GitHub and works as before. To enable the PEP, install that commit in the application:
+
+```sh
+npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34
+```
+
+The library's own tests and the demo (`demo/package.json`) depend on the same commit, and the lockfile pins it. The engine is not vendored. A relying party with no `pep` section never loads the package. A `pep` section without the package installed is refused when the relying party is built, with the error `config`:
+
+```text
+pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34
+```
+
+`local` is the default when `pep.mode` is omitted.
 
 ## Configure
 
@@ -112,6 +127,10 @@ const decision = await rp.decideSession(receiver, sessionId, login, {
 });
 res.writeHead(decision.httpStatus());
 ```
+
+The access takes the AuthZEN members in camelCase: `action`, `resourceType`, `resourceId`, and optionally `actionProperties`, `resourceProperties` and `context`. All of them reach the PEP; the package sets `context.application` and `context.supported_obligations` itself.
+
+The decision is the `iya-pep` package's `Decision`, which this library re-exports as a type (`Decision`, and `PepDecision`, the name it had before): `kind` is `Permit`, `Deny` or `Unavailable`; `why`, `obligations` and `advice` are properties; `isPermit()` is true and `httpStatus()` is 200 only for a Permit. It is the same `Decision` every Node library and every Rust library answers.
 
 `decideSession` denies when the identity provider's session has ended, and when the receiver is not tracking that session. A missing `sessionNotOnOrAfter` is not that denial. With no `pep` section the decision is Unavailable, `no pep section is configured`, and `httpStatus()` is 403.
 
@@ -169,7 +188,8 @@ The PEP's credential is the same in both: the certified key and the `remote-peps
 | The configuration is refused for the assertion key | It is `privateKey`, or it is the receiver's TLS client key. The messages are in [Configure](#configure). |
 | `pep must be an object` | `pep` is present and is not a JSON object. |
 | `ssf.clientCertificate and ssf.clientKey go together` | One of the pair is set and the other is not. |
-| `iya-pep could not be loaded` | The `pep` section is set and the `iya-pep` package is not installed. |
+| `pep is configured, and the iya-pep package is not installed` | The `pep` section is set and the optional `iya-pep` package is not installed. Install the commit the message names. |
+| `iya-pep could not be loaded` | The package is installed and failed to load; the message says why. |
 
 ## The demo
 
@@ -187,6 +207,6 @@ The script issues the receiver's TLS client certificate on every signals-on run 
 
 ## See also
 
-- [iya-pep](https://github.com/rcbj/iya-pep-nodejs): `Pep`, `PepConfig`, and the decision types.
+- [iya-pep](https://github.com/rcbj/iya-pep-nodejs): `Pep`, `PepConfig`, and `Decision`.
 - [Setting up iya-sts](configure.md) and [Running the demo](demo.md).
 - iya-sts's remote PEP page: the service's side of the binding.

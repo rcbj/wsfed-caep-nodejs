@@ -16,9 +16,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import {
   AUTHENTICATION_METHOD_CLAIM, MemorySessionIndex, NAME_CLAIM, POLICIES_CHANGED_EVENT, RelyingParty,
-  SignalsReceiver, asDecision, buildPep, deny, jwkThumbprint, pemThumbprint, pepSection, pepSubjectOf, permit, propertyName,
-  resolveConfig, ssfTlsClient, unavailable, usernameOf, wantsEvents, type PolicyPep, type WsFedLogin,
+  NOT_INSTALLED, SignalsReceiver, buildPep, deny, jwkThumbprint, loadPep, pemThumbprint, pepSection, pepSubjectOf, permit,
+  propertyName, resolveConfig, ssfTlsClient, unavailable, usernameOf, wantsEvents, type Decision, type PolicyPep, type WsFedLogin,
 } from '../src/index.ts';
+import { spawnSync } from 'node:child_process';
+import { Decision as PackageDecision } from 'iya-pep';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = (name: string) => join(here, 'fixtures', name);
@@ -115,34 +117,126 @@ describe('the PEP subject and decisions', () => {
     })), 'ada@example');
   });
 
-  it('answers 200 only for a Permit, and Unavailable when no pep section is configured', async () => {
-    assert.equal(permit().httpStatus(), 200);
-    assert.equal(permit().isPermit(), true);
-    assert.equal(deny('no').httpStatus(), 403);
-    assert.equal(unavailable('down').httpStatus(), 403);
-    assert.equal(asDecision({ kind: () => 'PERMIT', why: () => '' }).httpStatus(), 200);
-    assert.equal(asDecision({ kind: 'DENY', why: 'policy' }).httpStatus(), 403);
+  it('answers with the package\'s Decision: 200 only for a Permit, and Unavailable when no pep section is configured', async () => {
+    const permitted = await permit();
+    assert.ok(permitted instanceof PackageDecision);
+    assert.equal(permitted.kind, 'Permit');
+    assert.equal(permitted.httpStatus(), 200);
+    assert.equal(permitted.isPermit(), true);
+    const denied = await deny('no');
+    assert.ok(denied instanceof PackageDecision);
+    assert.equal(denied.kind, 'Deny');
+    assert.equal(denied.why, 'no');
+    assert.equal(denied.httpStatus(), 403);
+    assert.equal((await unavailable('down')).kind, 'Unavailable');
+    assert.equal((await unavailable('down')).httpStatus(), 403);
     const rp = new RelyingParty(resolveConfig(base), undefined);
     const decision = await rp.decide(login(), { action: 'read', resourceType: 'order', resourceId: '42' });
-    assert.equal(decision.kind, 'unavailable');
-    assert.equal(decision.why(), 'no pep section is configured');
+    assert.ok(decision instanceof PackageDecision);
+    assert.equal(decision.kind, 'Unavailable');
+    assert.equal(decision.why, 'no pep section is configured');
     assert.equal(decision.httpStatus(), 403);
     const ended = await rp.decideSession(undefined, 'local', login({ sessionNotOnOrAfter: new Date(Date.now() - 1000) }), { action: 'read', resourceType: 'order', resourceId: '42' });
-    assert.equal(ended.why(), 'the identity provider\'s session has ended');
+    assert.equal(ended.kind, 'Deny');
+    assert.equal(ended.why, 'the identity provider\'s session has ended');
     const unsigned = await rp.decideSession(undefined, 'local', login({ sessionNotOnOrAfter: undefined }), { action: 'read', resourceType: 'order', resourceId: '42' });
-    assert.equal(unsigned.why(), 'no signed-in session');
+    assert.equal(unsigned.why, 'no signed-in session');
     assert.equal(unsigned.httpStatus(), 403);
   });
 
-  it('builds the installed iya-pep, and refuses a key that is the relying party\'s', async () => {
-    const mod = await import('iya-pep') as {
-      Pep?: { create?: unknown };
-      create?: unknown;
-      fromJson?: unknown;
-      PepConfig?: { fromJson?: unknown };
+  it('passes the full AuthZEN access, properties and context, to the package', async () => {
+    const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const keyDir = mkdtempSync(join(tmpdir(), 'wsfed-pep-access-'));
+    const keyPath = join(keyDir, 'pep.pem');
+    writeFileSync(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, { mode: 0o600 });
+    const pep = await buildPep(resolveConfig({ ...base, pep: { name: 'pep-orders', mode: 'central', assertionKey: keyPath } }), 'https://idp.example');
+    assert.ok(pep);
+    const seen: Array<{ subject: unknown; access: unknown }> = [];
+    const decided = PackageDecision.permit([], []);
+    pep.decide = (subject, access) => {
+      seen.push({ subject, access });
+      return decided;
     };
-    assert.equal(typeof (mod.Pep?.create ?? mod.create), 'function');
-    assert.equal(typeof (mod.fromJson ?? mod.PepConfig?.fromJson), 'function');
+    const { ask } = await import('../src/pep.ts');
+    const answer = await ask(pep, login(), {
+      action: 'write', resourceType: 'order', resourceId: '42',
+      actionProperties: { method: 'POST' },
+      resourceProperties: { owner: 'ada', amount: 3 },
+      context: { channel: 'web' },
+    });
+    assert.equal(answer, decided, 'the package\'s Decision is returned as it is');
+    assert.equal(seen.length, 1);
+    assert.deepEqual(seen[0]!.access, {
+      action: 'write', resourceType: 'order', resourceId: '42',
+      actionProperties: { method: 'POST' },
+      resourceProperties: { owner: 'ada', amount: 3 },
+      context: { channel: 'web' },
+    });
+    assert.deepEqual((seen[0]!.subject as { kind: string; id: string }).kind, 'user');
+    assert.equal((seen[0]!.subject as { id: string }).id, 'ada');
+    await ask(pep, login(), { action: 'read', resourceType: 'order', resourceId: '7' });
+    assert.deepEqual(seen[1]!.access, {
+      action: 'read', resourceType: 'order', resourceId: '7', actionProperties: {}, resourceProperties: {}, context: {},
+    });
+    pep.decide = () => ({ kind: 'Permit', isPermit: () => true, httpStatus: () => 200 }) as unknown as Decision;
+    const forged = await ask(pep, login(), { action: 'read', resourceType: 'order', resourceId: '7' });
+    assert.equal(forged.kind, 'Unavailable', 'only the package\'s Decision is an answer');
+    assert.equal(forged.httpStatus(), 403);
+  });
+
+  it('loads and works without iya-pep, and refuses a pep section saying how to install it', () => {
+    // A child process whose resolver hides iya-pep, as an install without the optional peer has it.
+    const hook = 'data:text/javascript,' + encodeURIComponent(
+      'export async function resolve(specifier, context, next) {' +
+      '  if (specifier === "iya-pep" || specifier.startsWith("iya-pep/")) {' +
+      '    const e = new Error("Cannot find package \'iya-pep\'"); e.code = "ERR_MODULE_NOT_FOUND"; throw e;' +
+      '  }' +
+      '  return next(specifier, context);' +
+      '}');
+    const index = new URL('../src/index.ts', import.meta.url).href;
+    const program = [
+      `import { register } from 'node:module';`,
+      `register(${JSON.stringify(hook)});`,
+      `const lib = await import(${JSON.stringify(index)});`,
+      `const base = ${JSON.stringify(base)};`,
+      `const login = { nameId: 'ada', attributes: {}, attributeFriendlyNames: {} };`,
+      `const out = {};`,
+      `const rp = new lib.RelyingParty(lib.resolveConfig(base), undefined);`,
+      `const d = await rp.decide(login, { action: 'read', resourceType: 'order', resourceId: '42' });`,
+      `out.noPep = [d.kind, d.why, d.httpStatus(), d.isPermit()];`,
+      `out.deny = (await lib.deny('x')).kind;`,
+      `try { await lib.buildPep(lib.resolveConfig({ ...base, pep: { name: 'p', assertionKey: '/nonexistent.pem' } }), 'https://idp.example'); out.built = true; }`,
+      `catch (e) { out.refused = [e.code, e.message]; }`,
+      `process.stdout.write(JSON.stringify(out));`,
+    ].join('\n');
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', program], { encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 0, run.stderr);
+    const out = JSON.parse(run.stdout) as { noPep: unknown[]; deny: string; built?: boolean; refused?: [string, string] };
+    assert.deepEqual(out.noPep, ['Unavailable', 'no pep section is configured', 403, false]);
+    assert.equal(out.deny, 'Deny');
+    assert.equal(out.built, undefined);
+    assert.deepEqual(out.refused, ['config', NOT_INSTALLED]);
+    assert.match(NOT_INSTALLED, /npm install github:rcbj\/iya-pep-nodejs#[0-9a-f]{40}$/);
+  });
+
+  it('pins the same iya-pep commit in the peer dependency, the dev dependency, the lockfile and NOT_INSTALLED', () => {
+    const manifest = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8')) as Record<string, Record<string, unknown>>;
+    const spec = manifest.peerDependencies!['iya-pep'] as string;
+    assert.match(spec, /^github:rcbj\/iya-pep-nodejs#[0-9a-f]{40}$/);
+    assert.equal((manifest.peerDependenciesMeta!['iya-pep'] as { optional: boolean }).optional, true);
+    assert.equal(manifest.devDependencies!['iya-pep'], spec);
+    assert.equal(manifest.dependencies!['iya-pep'], undefined, 'iya-pep is not a hard dependency');
+    assert.ok(NOT_INSTALLED.endsWith(spec));
+    const lock = JSON.parse(readFileSync(join(here, '..', '..', '..', 'package-lock.json'), 'utf8')) as { packages: Record<string, { resolved?: string }> };
+    assert.ok(lock.packages['node_modules/iya-pep']?.resolved?.endsWith(`#${spec.split('#')[1]}`));
+    const demo = JSON.parse(readFileSync(join(here, '..', '..', '..', 'demo', 'package.json'), 'utf8')) as { dependencies: Record<string, string> };
+    assert.equal(demo.dependencies['iya-pep'], spec, 'the demo image installs the pinned package');
+  });
+
+  it('builds the installed iya-pep, and refuses a key that is the relying party\'s', async () => {
+    const mod = await loadPep();
+    assert.equal(typeof mod.create, 'function');
+    assert.equal(typeof mod.fromJson, 'function');
     const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
     const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
     const keyDir = mkdtempSync(join(tmpdir(), 'wsfed-pep-engine-'));
@@ -155,13 +249,14 @@ describe('the PEP subject and decisions', () => {
     assert.equal(local.keyThumbprint(), pemThumbprint(pem));
     assert.equal(wantsEvents(local), true);
     assert.equal(local.config().application, 'https://app.example/');
-    const held = asDecision(await local.decide(
-      { id: 'ada', properties: { acr: 'urn:example:acr' } },
-      { action: 'read', resourceType: 'order', resourceId: '42' },
-    ));
-    assert.equal(held.kind, 'unavailable');
+    const held = await local.decide(
+      mod.user('ada', { acr: 'urn:example:acr' }),
+      mod.access('read', 'order', '42'),
+    );
+    assert.ok(held instanceof PackageDecision);
+    assert.equal(held.kind, 'Unavailable');
     assert.equal(held.httpStatus(), 403);
-    assert.match(held.why(), /no policy is held yet/);
+    assert.match(held.why, /no policy is held yet/);
     const central = await buildPep(resolveConfig({
       ...base, pep: { name: 'pep-orders', mode: 'central', assertionKey: keyPath },
     }), 'https://idp.example');
@@ -190,7 +285,7 @@ describe('the PEP subject and decisions', () => {
     const clash: PolicyPep = {
       keyThumbprint: () => thumbprint!,
       config: () => ({ mode: 'local', application: 'https://app.example/' }),
-      start() {}, stop() {}, decide() { return deny('no'); }, onPolicyEvent() {}, setEventStream() {}, status() { return {}; },
+      start() {}, stop() {}, decide() { return PackageDecision.deny('no'); }, onPolicyEvent() {}, setEventStream() {}, status() { return {}; },
     };
     assert.throws(() => new SignalsReceiver({
       transmitter: 'http://127.0.0.1:9', tls: { key: pem, cert: 'cert' }, pep: clash, onEndSessions() {},
@@ -251,7 +346,7 @@ describe('the receiver and the PEP', () => {
     const pep: PolicyPep = {
       keyThumbprint: () => 'pep-key',
       config: () => ({ mode: 'local', permitCacheMs: 0, application: 'https://app.example/' }),
-      start() {}, stop() {}, decide() { return deny('no'); },
+      start() {}, stop() {}, decide() { return PackageDecision.deny('no'); },
       onPolicyEvent(payload) { policies.push(payload); },
       setEventStream(state) { states.push(state); },
       status() { return { name: 'pep-orders', mode: 'local', application: 'https://app.example/', registered: true, running: true, holdsPolicy: true, policyCount: 1, syncToken: 't', decisions: 0, allowed: 0, refused: 0, unavailable: 0, keyThumbprint: 'pep-key', lastError: null, pdpUrl: 'https://idp.example', eventStream: 'requested', eventsReceived: 0, catalogueSubjectProperties: ['acr'] }; },

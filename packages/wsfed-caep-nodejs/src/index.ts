@@ -23,10 +23,13 @@ export type { LoginOptions, LoginRequest, RelyingPartyOptions, ReplyOptions, Rep
 export { readConfigFile, resolveConfig, ssfTlsClient } from './config.ts';
 export type { ResolvedConfig, WsFedConfig } from './config.ts';
 export {
-  AUTHENTICATION_METHOD_CLAIM, NAME_CLAIM, POLICIES_CHANGED_EVENT, asDecision, buildPep, deny, jwkThumbprint,
-  pemThumbprint, pepSection, permit, propertyName, statusMap, subjectOf as pepSubjectOf, unavailable, usernameOf, wantsEvents,
+  AUTHENTICATION_METHOD_CLAIM, IYA_PEP_SPEC, NAME_CLAIM, NOT_INSTALLED, POLICIES_CHANGED_EVENT, accessOf, buildPep, deny,
+  jwkThumbprint, loadPep, pemThumbprint, pepSection, permit, propertyName, statusMap, subjectOf as pepSubjectOf, unavailable,
+  usernameOf, wantsEvents,
 } from './pep.ts';
-export type { AccessRequest, EventStreamState, PepDecision, PepView, PolicyPep } from './pep.ts';
+export type { AccessRequest, Decision, EventStreamState, PepDecision, PepView, PolicyPep } from './pep.ts';
+/** The iya-pep package's obligation, as a Permit carries it. A type only: nothing loads the package. */
+export type { Obligation } from 'iya-pep';
 export type { WsFedLogin } from './token.ts';
 export type { IdpMetadata } from './metadata.ts';
 export { MemoryReplayCache } from './replay.ts';

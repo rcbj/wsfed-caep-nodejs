@@ -5,7 +5,7 @@
 # `docker build --target test` runs the suite in the Node image. That stage is not a parent of the
 # demo image, so `docker build .` and `docker compose build` do not run it.
 # The demo image compiles the library, then keeps the compiled library, its runtime dependencies
-# (xml-crypto, @xmldom/xmldom, and iya-pep),
+# (xml-crypto and @xmldom/xmldom, and iya-pep, the optional peer the demo's package.json pins to a commit),
 # the demo (Node runs server.ts as it is), and the sources `node scripts/configure-iya-sts.ts` needs.
 # The iya-sts listener CA trust chain IS in the image: idpCa's file, demo/generated/idp-ca.pem, which
 # the install script (scripts/configure-iya-sts.ts) wrote before the build. The key pair and both
@@ -31,13 +31,14 @@ COPY package.json package-lock.json ./
 COPY packages/wsfed-caep-nodejs/package.json packages/wsfed-caep-nodejs/
 COPY demo/package.json demo/
 RUN npm ci --workspaces --include-workspace-root --ignore-scripts
+# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile pins,
+# and the runtime stage copies dist alone; no other package's install scripts run. It comes before
+# the library's build, which reads the package's types (the Decision it re-exports).
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 COPY packages/wsfed-caep-nodejs/tsconfig.json packages/wsfed-caep-nodejs/
 COPY packages/wsfed-caep-nodejs/src packages/wsfed-caep-nodejs/src
 RUN npm run build -w packages/wsfed-caep-nodejs
-# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names,
-# and the runtime stage copies dist alone; no other package's install scripts run.
-COPY scripts/ensure-iya-pep.mjs scripts/
-RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 
 FROM node:26.12.1-alpine
 ENV NODE_ENV=production

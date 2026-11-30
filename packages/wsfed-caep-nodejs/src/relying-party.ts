@@ -29,7 +29,7 @@ import { readConfigFile, resolveConfig, type ResolvedConfig, type WsFedConfig } 
 import { WsFedError } from './errors.ts';
 import { send, type BackChannelOptions } from './http.ts';
 import { readIdpMetadata, writeRpMetadata, type IdpMetadata } from './metadata.ts';
-import { ask, buildPep, deny, unavailable, type AccessRequest, type PepDecision, type PolicyPep } from './pep.ts';
+import { ask, buildPep, deny, unavailable, type AccessRequest, type Decision, type PolicyPep } from './pep.ts';
 import { MemoryReplayCache, type ReplayCache } from './replay.ts';
 import type { SignalsReceiver } from './ssf/receiver.ts';
 import { validateToken, type WsFedLogin } from './token.ts';
@@ -122,7 +122,7 @@ export class RelyingParty {
    * Decides one access for a validated sign-in. With no `pep` section the answer is Unavailable:
    * nothing here permits by default. Never throws.
    */
-  decide(login: WsFedLogin, access: AccessRequest): Promise<PepDecision> {
+  decide(login: WsFedLogin, access: AccessRequest): Promise<Decision> {
     return ask(this.#pep, login, access);
   }
 
@@ -131,15 +131,15 @@ export class RelyingParty {
    * receiver no longer tracks, or one whose SessionNotOnOrAfter is now or past, is denied without
    * asking. A missing SessionNotOnOrAfter is not denied for that reason. Never throws.
    */
-  async decideSession(receiver: SignalsReceiver | undefined, localId: string, login: WsFedLogin, access: AccessRequest): Promise<PepDecision> {
+  async decideSession(receiver: SignalsReceiver | undefined, localId: string, login: WsFedLogin, access: AccessRequest): Promise<Decision> {
     try {
       if (login.sessionNotOnOrAfter && login.sessionNotOnOrAfter.getTime() <= Date.now()) {
-        return deny('the identity provider\'s session has ended');
+        return await deny('the identity provider\'s session has ended');
       }
-      if (!receiver || !(await receiver.isTracked(localId))) return deny('no signed-in session');
+      if (!receiver || !(await receiver.isTracked(localId))) return await deny('no signed-in session');
       return await this.decide(login, access);
     } catch (err) {
-      return unavailable(err instanceof Error && err.message ? err.message : 'the decision failed');
+      return await unavailable(err instanceof Error && err.message ? err.message : 'the decision failed');
     }
   }
 
