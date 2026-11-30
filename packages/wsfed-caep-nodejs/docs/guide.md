@@ -150,7 +150,7 @@ The library is per sign-in, so several people in one browser is the application'
 - **The URL says which person a tab is for**, as a stable per-account id (`/u/<account>/…`), not a position. A cookie is shared by every tab, so it can't say that.
 - **Adding a person:** `rp.login({ forceAuthn: true })` (`wfresh=0`), so the identity provider authenticates someone instead of signing the current person in again. WS-Federation has no subject hint; an identity provider that reads one of its own takes it through `params`.
 
-The trap: **the reply URL cannot read a `SameSite=Lax` cookie** when the response arrives, because it is a cross-site POST. Note the account set in the cookie that carries the request id: it is scoped to the reply URL, `SameSite=None` and signed. Otherwise every sign-in starts a new set and the browser forgets everyone else.
+The trap: **the reply URL cannot read a `SameSite=Lax` cookie** when the response arrives, because it is a cross-site POST. Note the account set in the cookie that carries the request id: `SameSite=None` and signed, with a path that also reaches the login route, so a second tab's sign-in keeps the first one's id. Otherwise every sign-in starts a new set and the browser forgets everyone else. Give the set a fresh id when a sign-in starts and record that id there, so an id planted before the sign-in reaches nothing; at the reply, add the person only to that recorded set, and never let one set id lead to another.
 
 The identity provider must also let one browser hold several sessions. Otherwise a second sign-in ends the first person's IdP session, and its CAEP `session-revoked` then ends their session here too.
 

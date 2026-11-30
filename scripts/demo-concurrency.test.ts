@@ -4,7 +4,8 @@
 // Concurrency through the demo: the real demo/server.ts, started as its own process against the stub
 // identity provider and a stub Shared Signals transmitter, driven by many "browsers" (one cookie jar
 // each) at once. Each person must end with their own session; one browser's sign-out leaves the others;
-// two sign-ins finishing at once in one browser keep both accounts; a protected page decides for the
+// two sign-ins finishing at once in a browser that has an account keep both, and in a new browser keep
+// exactly one and nothing of the other; no browser joins or drops another's; a protected page decides for the
 // account its URL names; a session-revoked event about A leaves B signed in, and one about nobody here
 // ends nothing; the list of events /live-status shows stays bounded.
 
@@ -35,27 +36,47 @@ let BASE = '';
 let REALM = '';
 let REPLY = '';
 
-/** A browser: its own cookie jar. Paths and Secure are ignored; every cookie goes on every request. */
+/**
+ * A browser: its own cookie jar. A cookie goes only to requests under its Path, and a CROSS-SITE request
+ * (the identity provider's POST to the reply URL) carries only SameSite=None cookies, as a browser does.
+ * Secure is ignored (the demo is plain http here).
+ */
 class Browser {
-  jar = new Map<string, string>();
-  cookieHeader(): string {
-    return [...this.jar].map(([k, v]) => `${k}=${v}`).join('; ');
+  jar = new Map<string, { value: string; path: string; sameSite: string }>();
+  cookieHeader(path = '/', crossSite = false): string {
+    const at = path.split('?')[0]!;
+    return [...this.jar]
+      .filter(([, c]) => c.path === '/' || at === c.path || at.startsWith(`${c.path}/`))
+      .filter(([, c]) => !crossSite || c.sameSite === 'none')
+      .map(([k, c]) => `${k}=${c.value}`).join('; ');
+  }
+  set(name: string, value: string, sameSite = 'lax', path = '/'): void {
+    this.jar.set(name, { value, path, sameSite });
+  }
+  value(name: string): string | undefined {
+    return this.jar.get(name)?.value;
+  }
+  copy(): Browser {
+    const b = new Browser();
+    b.jar = new Map(this.jar);
+    return b;
   }
   take(res: Response): void {
     for (const line of res.headers.getSetCookie()) {
-      const [pair] = line.split(';');
+      const [pair, ...attributes] = line.split(';');
       const eq = pair!.indexOf('=');
       const k = pair!.slice(0, eq).trim();
       const v = pair!.slice(eq + 1).trim();
+      const attr = (name: string) => attributes.map((a) => a.trim()).find((a) => a.toLowerCase().startsWith(`${name}=`))?.slice(name.length + 1);
       if (/Max-Age=0/i.test(line) || v === '') this.jar.delete(k);
-      else this.jar.set(k, v);
+      else this.jar.set(k, { value: v, path: attr('path') || '/', sameSite: (attr('samesite') ?? 'lax').toLowerCase() });
     }
   }
-  async request(path: string, init: { method?: string; body?: string; keep?: boolean; cookie?: string } = {}): Promise<Response> {
+  async request(path: string, init: { method?: string; body?: string; keep?: boolean; cookie?: string; crossSite?: boolean } = {}): Promise<Response> {
     const res = await fetch(BASE + path, {
       method: init.method ?? 'GET',
       redirect: 'manual',
-      headers: { cookie: init.cookie ?? this.cookieHeader(), ...(init.body ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) },
+      headers: { cookie: init.cookie ?? this.cookieHeader(path, init.crossSite), ...(init.body ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) },
       ...(init.body ? { body: init.body } : {}),
     });
     if (init.keep !== false) this.take(res);
@@ -74,9 +95,17 @@ function signInBody(name: string, requestId: string): string {
 
 async function signIn(b: Browser, name: string, add = false): Promise<{ status: number; account: string }> {
   const login = await b.request(add ? '/login?add=1' : '/login');
-  const cb = await b.request('/wsfed', { method: 'POST', body: signInBody(name, requestIdOf(login)) });
+  const cb = await b.request('/wsfed', { method: 'POST', body: signInBody(name, requestIdOf(login)), crossSite: true });
   return { status: cb.status, account: (cb.headers.get('location') ?? '').split('/')[2] ?? '' };
 }
+
+/** The identity provider's replies to these started sign-ins, all posted at once with the cookies the browser holds now. */
+function replyTogether(b: Browser, started: Array<[Response, string]>): Promise<Response[]> {
+  const cookie = b.cookieHeader('/wsfed', true);
+  return Promise.all(started.map(([login, name]) => b.request('/wsfed', { method: 'POST', body: signInBody(name, requestIdOf(login)), keep: false, cookie })));
+}
+
+const accountIn = (res: Response) => (res.headers.get('location') ?? '').split('/')[2] ?? '';
 
 const liveStatus = async (b: Browser) => (await (await b.request('/live-status')).json()) as { signedIn: boolean; subject: string | null; receiver: string; events: unknown[] };
 const canOpen = async (b: Browser, account: string) => (await b.request(`/u/${account}/`, { keep: false })).status === 200;
@@ -95,6 +124,9 @@ describe('concurrency: the demo with many browsers', () => {
   let demo: ChildProcess | undefined;
   let stub: StubTransmitter;
   let log = '';
+
+  /** Whether the receiver ever asked the transmitter to add this person. */
+  const everAdded = (name: string) => stub.subjectCalls.some((c) => c.add && Object.values(c.subject).some((v) => v === `urn:uuid:${name}` || v === `${name}@example.com`));
 
   before(async () => {
     stub = await startTransmitter();
@@ -150,24 +182,96 @@ describe('concurrency: the demo with many browsers', () => {
   });
 
   it('concurrency: two sign-ins finishing at once in one browser keep both accounts, whichever answer lands last', async () => {
-    const b = new Browser();
-    const alice = await signIn(b, 'alice');
-    const l1 = await b.request('/login?add=1');
-    const l2 = await b.request('/login?add=1');
-    const cookie = b.cookieHeader();
-    const [r1, r2] = await Promise.all([
-      b.request('/wsfed', { method: 'POST', body: signInBody('bob', requestIdOf(l1)), keep: false, cookie }),
-      b.request('/wsfed', { method: 'POST', body: signInBody('carol', requestIdOf(l2)), keep: false, cookie }),
-    ]);
-    assert.equal(r1.status, 303);
-    assert.equal(r2.status, 303);
-    const accounts = { alice: alice.account, bob: r1.headers.get('location')!.split('/')[2]!, carol: r2.headers.get('location')!.split('/')[2]! };
-    for (const [label, last] of [['bob last', [r2, r1]], ['carol last', [r1, r2]]] as const) {
-      const view = new Browser();
-      view.jar = new Map(b.jar);
-      for (const res of last) view.take(res);
-      for (const [who, account] of Object.entries(accounts)) assert.equal(await canOpen(view, account), true, `${label}: ${who} was lost`);
+    for (let round = 0; round < 4; round++) {
+      const b = new Browser();
+      const alice = await signIn(b, `alice${round}`);
+      const l1 = await b.request('/login?add=1');
+      const l2 = await b.request('/login?add=1');
+      const [r1, r2] = await replyTogether(b, [[l1, `bob${round}`], [l2, `carol${round}`]]);
+      assert.equal(r1!.status, 303, log);
+      assert.equal(r2!.status, 303, log);
+      const accounts = { alice: alice.account, bob: accountIn(r1!), carol: accountIn(r2!) };
+      for (const [label, last] of [['bob last', [r2!, r1!]], ['carol last', [r1!, r2!]]] as const) {
+        const view = b.copy();
+        for (const res of last) view.take(res);
+        for (const [who, account] of Object.entries(accounts)) assert.equal(await canOpen(view, account), true, `round ${round}, ${label}: ${who} was lost`);
+      }
     }
+  });
+
+  it('concurrency: two sign-ins finishing at once in a new browser keep exactly one, and nothing of the other', async () => {
+    for (let round = 0; round < 4; round++) {
+      const b = new Browser();
+      const l1 = await b.request('/login');
+      const l2 = await b.request('/login');
+      const names = [`dora${round}`, `ed${round}`];
+      const responses = await replyTogether(b, [[l1, names[0]!], [l2, names[1]!]]);
+      for (const r of responses) assert.equal(r.status, 303, log);
+      const placed = responses.map((r) => r.headers.get('location') ?? '');
+      const keptAt = placed.findIndex((l) => l.startsWith('/u/'));
+      assert.ok(keptAt >= 0, `round ${round}: one sign-in is placed: ${placed.join(', ')}`);
+      assert.equal(placed[1 - keptAt], '/?again=1', `round ${round}: the other is told to sign in again`);
+      const kept = accountIn(responses[keptAt]!);
+      for (const order of [[0, 1], [1, 0]]) {
+        const view = b.copy();
+        for (const i of order) view.take(responses[i]!);
+        assert.equal(await canOpen(view, kept), true, `round ${round}: the kept account, whichever response came last`);
+        assert.equal((await liveStatus(view)).subject, names[keptAt], `round ${round}: only the kept person is signed in here`);
+        const page = await (await view.request(`/u/${kept}/`, { keep: false })).text();
+        assert.match(page, new RegExp(`>${names[keptAt]}<`));
+        assert.doesNotMatch(page, new RegExp(`>${names[1 - keptAt]}<`), `round ${round}: the other person is not in the account list`);
+      }
+      await until(`${names[keptAt]} to be added to the stream`, async () => everAdded(names[keptAt]!));
+      assert.equal(everAdded(names[1 - keptAt]!), false, `round ${round}: the other person was never tracked by the receiver`);
+      assert.match(log, new RegExp(`sign-in of ${names[1 - keptAt]} not kept`), `round ${round}: and no session was made for them`);
+    }
+  });
+
+  it('concurrency: no sign-in joins or drops another browser\'s', async () => {
+    // Two new browsers finishing at the same moment are each placed, in a set of their own.
+    const a = new Browser();
+    const z = new Browser();
+    const la = await a.request('/login');
+    const lz = await z.request('/login');
+    const [[ra], [rz]] = await Promise.all([replyTogether(a, [[la, 'oscar']]), replyTogether(z, [[lz, 'peggy']])]);
+    a.take(ra!);
+    z.take(rz!);
+    assert.equal((await liveStatus(a)).subject, 'oscar', log);
+    assert.equal((await liveStatus(z)).subject, 'peggy', log);
+    assert.equal(await canOpen(a, accountIn(rz!)), false);
+    assert.equal(await canOpen(z, accountIn(ra!)), false);
+
+    // A set id planted before the sign-in: /login gives the set a fresh id, and the planted id reaches
+    // nothing, not even through a later sign-in of the browser that planted it.
+    const mallory = new Browser();
+    await signIn(mallory, 'mallory');
+    const planted = mallory.value('aset')!;
+    const victim = new Browser();
+    victim.set('aset', planted);
+    const signedIn = await signIn(victim, 'trent');
+    assert.equal(signedIn.status, 303, log);
+    assert.notEqual(victim.value('aset'), planted, 'the set has a new id');
+    assert.equal(await canOpen(victim, signedIn.account), true);
+    assert.equal(await canOpen(mallory, signedIn.account), false, 'the planted id does not reach the person who signed in');
+    const again = await signIn(mallory, 'mallory');
+    assert.equal(again.status, 303, log);
+    assert.equal(await canOpen(mallory, signedIn.account), false, 'nor does a sign-in of the browser that planted it');
+    assert.equal(await canOpen(victim, again.account), false, 'and the planter is not added to the victim\'s set');
+
+    // Set cookies planted between /login and the reply, the cross-site one (`wsfed_cleanup`) included:
+    // the reply is refused, not merged into the planted set.
+    const other = new Browser();
+    const started = await other.request('/login');
+    other.set('aset', mallory.value('aset')!);
+    const cleanup = mallory.jar.get('wsfed_cleanup')!;
+    other.set('wsfed_cleanup', cleanup.value, cleanup.sameSite, cleanup.path);
+    const [refused] = await replyTogether(other, [[started, 'victor']]);
+    assert.equal(refused!.status, 400, log);
+    assert.equal((await liveStatus(mallory)).subject, 'mallory', 'the planted set is unchanged');
+    const page = await (await mallory.request(`/u/${again.account}/`, { keep: false })).text();
+    assert.match(page, />mallory</);
+    assert.doesNotMatch(page, />victor</);
+    assert.equal(everAdded('victor'), false, 'and the refused person has no session to track');
   });
 
   it('concurrency: two tabs that started signing in finish one after the other, and both succeed', async () => {
@@ -175,8 +279,8 @@ describe('concurrency: the demo with many browsers', () => {
     const dave = await signIn(b, 'dave');
     const m1 = await b.request('/login?add=1');
     const m2 = await b.request('/login?add=1');
-    const f1 = await b.request('/wsfed', { method: 'POST', body: signInBody('erin', requestIdOf(m1)) });
-    const f2 = await b.request('/wsfed', { method: 'POST', body: signInBody('frank', requestIdOf(m2)) });
+    const f1 = await b.request('/wsfed', { method: 'POST', body: signInBody('erin', requestIdOf(m1)), crossSite: true });
+    const f2 = await b.request('/wsfed', { method: 'POST', body: signInBody('frank', requestIdOf(m2)), crossSite: true });
     assert.equal(f1.status, 303);
     assert.equal(f2.status, 303, 'the second tab\'s sign-in was refused');
     for (const account of [dave.account, f1.headers.get('location')!.split('/')[2]!, f2.headers.get('location')!.split('/')[2]!]) {

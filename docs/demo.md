@@ -40,7 +40,7 @@ One browser can hold several signed-in people. The account bar at the top of a s
 - **How the browser holds them.** One cookie, `aset`, names an *account set* kept on the server. Each person in it is a session of their own: their own sign-in, claims, CAEP and RISC events, and live event channel.
 - **iya-sts must allow it.** With `authn.multipleAccounts` off, signing a second person in ends the first person's iya-sts session, and its CAEP `session-revoked` ends that person's account here too. The setup script turns the setting on.
 - **Events stay with their person.** An event about one person reaches only that person's session and tabs.
-- **Two sign-ins at once.** Two tabs that each started **Add another account** can finish in either order, or at the same moment, and both people end up signed in: each sign-in clears only its own outstanding request, and joins the account set the other has just made.
+- **Two sign-ins at once.** Two tabs that each started **Add another account** can finish in either order, or at the same moment, and both people end up signed in: each sign-in clears only its own outstanding request, and joins the account set it started from. In a browser with nobody signed in yet, two sign-ins that finish at the same moment keep one person; the other tab says so and asks for that sign-in again, and no session is kept for that person. Each sign-in gives the browser's account set a new id when it starts, so an id from before it reaches nothing, and a response that arrives with a set cookie naming a different account set is refused.
 - **Protected pages are per account.** `/u/<account>/attribute-protected` and `/u/<account>/orders/<id>` decide for that account, and the top bar on an account's page links them. The top-level `/attribute-protected` and `/orders/<id>` decide only when the browser holds one account; with several they answer 300 with a link per account, rather than decide for whoever signed in first.
 - **Several browsers at once.** The demo serves every browser concurrently, and keeps nothing about a person in a process-wide variable: each person's state is their own session.
 
@@ -74,8 +74,8 @@ To run it without a container: `npm run build && npm start`.
 
 ## How it handles the browser
 
-- **`wsfed_pending`** holds the outstanding sign-in ids (the last three, so two tabs can sign in at once), HMAC-signed, scoped to `/wsfed`, for ten minutes. It is `SameSite=None; Secure`, because the response arrives as a **cross-site POST**, on which a `Lax` cookie is not sent. Browsers treat `http://localhost` as secure, so this works locally. A deployment needs HTTPS.
-- **`aset`** is the account set, `SameSite=Lax; HttpOnly`, set after the response is accepted, and ending no later than the identity provider's `SessionNotOnOrAfter`.
+- **`wsfed_pending`** holds the outstanding sign-in ids (the last three, so two tabs can sign in at once) and the account set they started from, HMAC-signed, `Path=/` so that `/login` sees the ids of tabs already signing in, for ten minutes. It is `SameSite=None; Secure`, because the response arrives as a **cross-site POST**, on which a `Lax` cookie is not sent. Browsers treat `http://localhost` as secure, so this works locally. A deployment needs HTTPS.
+- **`aset`** is the account set, `SameSite=Lax; HttpOnly`, set when a sign-in starts and after the response is accepted, and ending no later than the identity provider's `SessionNotOnOrAfter`.
 - **`wsfed_cleanup`** names the account set for `wsignoutcleanup1.0`, sealed, `SameSite=None; Secure`, scoped to `/wsfed`.
 - The pages send a strict Content-Security-Policy; the signed-in page allows only its own script (`/app.js`) and connections back to its own origin.
 - A refused sign-in shows the `WsFedError` code and message. That is for the demo: a production application logs it and tells the person only that sign-in failed.
