@@ -22,8 +22,10 @@ RUN npm ci --workspaces --include-workspace-root --ignore-scripts
 RUN apk add --no-cache openssl
 COPY packages/wsfed-caep-nodejs packages/wsfed-caep-nodejs
 COPY scripts scripts
-# demo/server.ts is read, not run: a test checks its catch-all shows no error message.
+# demo/server.ts is read by one test (its catch-all shows no error message) and run by another
+# (scripts/demo-concurrency.test.ts starts it against the stub identity provider), which needs its pages.
 COPY demo/wsfed.json demo/access.ts demo/server.ts demo/
+COPY demo/public demo/public
 RUN node scripts/ensure-iya-pep.mjs && npm test
 
 FROM node:26.12.1-alpine AS build

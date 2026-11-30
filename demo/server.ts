@@ -26,8 +26,11 @@
 //   POST /u/<a>/logout    signs that account out of this application; the others stay
 //   POST /logout          signs every account in this browser out of this application; ?idp=1 then signs
 //                         out at the identity provider too (wa=wsignout1.0)
-//   GET  /attribute-protected   the PEP: read on attribute-protected/attr1. 401 signed out, else httpStatus()
-//   GET  /orders/<id>     read on that order; any other method is write. No extra slash.
+//   GET  /u/<a>/attribute-protected   the PEP, for THAT account: read on attribute-protected/attr1.
+//                         401 when it is not signed in here, else httpStatus()
+//   GET  /u/<a>/orders/<id>  read on that order, for that account; any other method is write. No extra slash.
+//   GET  /attribute-protected, /orders/<id>   the same, when this browser holds exactly one account; with
+//                         several, a page linking each account's own URL (the PEP is not asked for anyone)
 //   GET  /pep-status      the embedded PEP's status, or {"configured":false}. No secret. 401 signed out.
 //   GET  /live-status     signedIn, subject (the username, not the opaque sub), receiver, events, and pep.
 //   GET  /healthz         for the container's health check
@@ -40,9 +43,15 @@
 // is on. An event that revokes a session, or disables, purges or compromises an account, ENDS the matching
 // local sessions here, and their open tabs are told at once. iya-sts main sets the assertion SessionIndex
 // to the assertion id. A CAEP session-revoked subject names the sign-on session, so the index finds nobody
-// and onEndSessions is not asked to drop the login. This demo ends its one session from the event handler,
-// as wsfed-caep-java does in Demo.java. A `pep` section is the embedded PEP. The demo passes it to the
-// receiver and decides /attribute-protected and /orders/<id> with decideSession.
+// and onEndSessions is not asked to drop the login. This demo then ends the sessions of the event's PERSON
+// (its subject, else its email) from the event handler, and nobody else's: an event that names nobody
+// signed in here ends nothing. A `pep` section is the embedded PEP. The demo passes it to the receiver and
+// decides /u/<a>/attribute-protected and /u/<a>/orders/<id> with decideSession, for that account.
+//
+// SEVERAL USERS AT ONCE. Every request is served concurrently by Node's event loop. Nothing per person is
+// kept in a process-wide "current" variable: each person's sign-in, events and tabs hang off their own
+// session, found from their browser's cookie. The account-set bookkeeping of a sign-in is done without an
+// await between reading the set and writing it, so two sign-ins finishing at once cannot lose an account.
 //
 // Three cookies. `wsfed_pending` holds the outstanding sign-in ids (the `id` in each wctx), HMAC-signed,
 // scoped to the reply URL, and SameSite=None: the identity provider posts the sign-in response from a
@@ -56,7 +65,8 @@ import { readFileSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { EVENT, RelyingParty, SignalsReceiver, WsFedError, ssfTlsClient, statusMap, usernameOf, type AccessRequest, type SignalEvent, type WsFedLogin } from 'wsfed-caep-nodejs';
+import { createHash } from 'node:crypto';
+import { EVENT, RelyingParty, SignalsReceiver, WsFedError, ssfTlsClient, statusMap, trackedFrom, usernameOf, type AccessRequest, type SignalEvent, type WsFedLogin } from 'wsfed-caep-nodejs';
 import { internalErrorPage, pepStatusAnswer, protectedAnswer, siteNav, userMenu } from './access.ts';
 import { onPort } from '../scripts/redirects.mjs';
 
@@ -142,6 +152,43 @@ const sessions = new Map<string, Session>();
 // Account sets: the browser's `aset` cookie names one; it lists the sessions of the people signed in there.
 const accountSets = new Map<string, string[]>();
 
+// TWO SIGN-INS IN ONE BROWSER AT ONCE. Every sign-in moves the browser's sessions to a NEW account-set id
+// (so a set id seen before a sign-in names nothing after it). Two tabs whose sign-ins finish together
+// both start from the same old set, and both carry the same `wsfed_pending` cookie. The first records, under
+// a hash of that cookie, the set it made; the second finds it there and adds its person to it, so neither
+// account is lost. The cookie holds this browser's outstanding request ids, which nobody else sees, so
+// another browser cannot join the set. And because the browser keeps whichever `aset` it is sent LAST, a
+// set superseded this way forwards to its successor for a while.
+const BURST_MS = 10 * 60_000;
+const MAX_BURST = 10_000;
+const setsByPending = new Map<string, { set: string; until: number }>();
+const forwardedSets = new Map<string, { set: string; until: number }>();
+
+function rememberSet(map: Map<string, { set: string; until: number }>, key: string, set: string): void {
+  const now = Date.now();
+  if (map.size >= MAX_BURST) {
+    for (const [k, v] of map) if (v.until <= now) map.delete(k);
+    while (map.size >= MAX_BURST) map.delete(map.keys().next().value!);
+  }
+  map.delete(key);
+  map.set(key, { set, until: now + BURST_MS });
+}
+
+/** The account set a set id names now: itself, or the set a concurrent sign-in moved it to. */
+function currentSet(setId: string | undefined): string | undefined {
+  let id = setId;
+  for (let hops = 0; id && hops < 16; hops++) {
+    const next = forwardedSets.get(id);
+    if (!next) break;
+    if (next.until <= Date.now()) {
+      forwardedSets.delete(id);
+      break;
+    }
+    id = next.set;
+  }
+  return id;
+}
+
 /** Ends a local session wherever it was: the session, its place in its account set, its tabs. */
 function endSession(sid: string): void {
   const s = sessions.get(sid);
@@ -191,16 +238,34 @@ let receiverState = FILE.signals === false ? 'signals are off' : SSF ? 'starting
 /** What the events tab says the receiver presents. The realm-issued certificate replaces the RP's own. */
 let receiverTls = 'this service provider\'s own certificate';
 /** Accepted events for GET /live-status: type and jti only. No tokens. */
+/** The newest LIVE_EVENTS, oldest first. Bounded, as every process-wide list here is. */
+const LIVE_EVENTS = 100;
 const liveEvents: Array<{ type: string; jti: string }> = [];
+
+/**
+ * The local sessions of the person a session-revoked event names, by subject, else by email. Never
+ * anyone else's: an event about a person who is not signed in here names nothing.
+ */
+export function sessionsOfPerson(event: Pick<SignalEvent, 'subject'>, all: Iterable<[string, { login: WsFedLogin }]>): string[] {
+  const { person, email } = event.subject;
+  if (!person && !email) return [];
+  const out: string[] = [];
+  for (const [sid, s] of all) {
+    const tracked = trackedFrom(sid, s.login);
+    if (person ? tracked.person === person : !!tracked.email && tracked.email.toLowerCase() === email!.toLowerCase()) out.push(sid);
+  }
+  return out;
+}
 
 async function remember(event: SignalEvent): Promise<void> {
   liveEvents.push({ type: event.type, jti: event.jti ?? '' });
+  if (liveEvents.length > LIVE_EVENTS) liveEvents.splice(0, liveEvents.length - LIVE_EVENTS);
   // iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id.
   // The CAEP session-revoked subject names the sign-on session, so the index finds
-  // nobody and onEndSessions is not asked to drop this login. This demo ends its
-  // one session here, as wsfed-caep-java does in Demo.java.
+  // nobody and onEndSessions is not asked to drop this login. This demo then ends
+  // the sessions of the PERSON the event names, and only theirs.
   if (event.type !== EVENT.sessionRevoked || event.sessions.length > 0) return;
-  const ids = [...sessions.keys()];
+  const ids = sessionsOfPerson(event, sessions);
   for (const sid of ids) {
     endSession(sid);
     tell(sid, 'signed-out', {
@@ -209,7 +274,7 @@ async function remember(event: SignalEvent): Promise<void> {
     });
     await receiver?.untrack(sid);
   }
-  if (ids.length) console.log(`ssf: session-revoked matched no session index; ended ${ids.length} local session(s)`);
+  console.log(`ssf: session-revoked matched no IdP session; ended ${ids.length} local session(s) of the person it names`);
 }
 
 function startReceiver(rp: RelyingParty): void {
@@ -336,8 +401,9 @@ function accountsOf(req: IncomingMessage): Array<{ sid: string; session: Session
   return accountsOfSet(cookies(req).aset);
 }
 
-function accountsOfSet(setId: string | undefined): Array<{ sid: string; session: Session }> {
+function accountsOfSet(setIdGiven: string | undefined): Array<{ sid: string; session: Session }> {
   const out: Array<{ sid: string; session: Session }> = [];
+  const setId = currentSet(setIdGiven);
   for (const sid of (setId && accountSets.get(setId)) || []) {
     const session = sessions.get(sid);
     if (!session) continue;
@@ -372,12 +438,12 @@ function send(res: ServerResponse, status: number, body: string | Buffer, header
   res.end(body);
 }
 
-function page(title: string, body: string): string {
+function page(title: string, body: string, base?: string): string {
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">wsfed-caep-nodejs demo</a>${siteNav()}</header><main>
+<body><header><a href="/">wsfed-caep-nodejs demo</a>${siteNav(base)}</header><main>
 ${body}
 </main><footer>A traditional web application signing in with WS-Federation through <a href="https://www.npmjs.com/package/wsfed-caep-nodejs">wsfed-caep-nodejs</a>.</footer></body>
 </html>
@@ -483,7 +549,7 @@ ${tabs(base, tab, count)}
 <p id="signal-toast" class="notice" hidden></p>
 <div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
-<script src="/app.js"></script>`);
+<script src="/app.js"></script>`, base);
   }
   return page('Sign in', `<h1>Sign in with WS-Federation</h1>
 ${problem ? `<p class="problem">${esc(problem)}</p>` : ''}
@@ -636,7 +702,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     });
     // Keep the last few outstanding ids, so two tabs signing in at once both succeed.
     const before = unseal<Pending>(cookies(req).wsfed_pending)?.ids ?? [];
-    const setNow = cookies(req).aset;
+    const setNow = currentSet(cookies(req).aset);
     const pending = cookie('wsfed_pending', sealed({ ids: [request.id, ...before].slice(0, 3), ...(setNow && accountSets.has(setNow) ? { set: setNow } : {}) }), { path: replyPath(rp), maxAge: 600, sameSite: 'None' });
     res.writeHead(302, { location: request.url, 'set-cookie': pending, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
     res.end();
@@ -661,10 +727,14 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       console.log(`wsignoutcleanup1.0: ${ended.length} account(s) signed out of this browser`);
       return send(res, 200, GIF, { 'content-type': 'image/gif', 'set-cookie': cookie('wsfed_cleanup', '', { path: replyPath(rp), maxAge: 0, sameSite: 'None' }) });
     }
-    const pending = unseal<Pending>(cookies(req).wsfed_pending);
+    const pendingRaw = cookies(req).wsfed_pending;
+    const pending = unseal<Pending>(pendingRaw);
+    const pendingKey = pendingRaw ? createHash('sha256').update(pendingRaw).digest('base64url') : undefined;
     const clearPending = cookie('wsfed_pending', '', { path: replyPath(rp), maxAge: 0, sameSite: 'None' });
     try {
       const login = await rp.handleReply({ method, url: req.url ?? '/', body }, { requestId: pending?.ids });
+      // From here to the set-cookie below there is no await until the account set is written: two
+      // sign-ins finishing at once each see the other's result, never a set the other has replaced.
       if (sessions.size >= MAX_SESSIONS) {
         for (const [k, s] of sessions) if (s.expires <= Date.now()) sessions.delete(k);
       }
@@ -673,32 +743,47 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       const until = Math.min(Date.now() + SESSION_MS, login.sessionNotOnOrAfter?.getTime() ?? Infinity);
       // Into this browser's account set. A person already in it is signed in again in their own place
       // (same account id, so their tabs keep their URL); anyone else is added. The set gets a NEW id at
-      // every sign-in, so a set id seen before a sign-in names nothing after it.
-      const oldSetId = pending?.set ?? cookies(req).aset;
+      // every sign-in, so a set id seen before a sign-in names nothing after it. A set a concurrent
+      // sign-in from this same browser (same pending cookie) has just made is joined, not replaced.
+      const burst = pendingKey ? setsByPending.get(pendingKey) : undefined;
+      const sibling = burst && burst.until > Date.now() ? currentSet(burst.set) : undefined;
+      const oldSetId = sibling ?? currentSet(pending?.set ?? cookies(req).aset);
       const accounts = accountsOfSet(oldSetId);
       const existing = accounts.find((a) => samePerson(a.session.login, login));
       const account = existing?.session.account ?? randomBytes(9).toString('base64url');
-      if (existing) {
-        endSession(existing.sid);
-        await receiver?.untrack(existing.sid);
-        tell(existing.sid, 'replaced', {});
-      }
+      if (existing) endSession(existing.sid);
       const setId = randomBytes(32).toString('base64url');
       const order = accounts.map((a) => (a.sid === existing?.sid ? sid : a.sid));
       if (!existing) order.push(sid);
-      if (oldSetId) accountSets.delete(oldSetId);
+      if (oldSetId) {
+        accountSets.delete(oldSetId);
+        // Only a set made by a sibling sign-in forwards: that id went to this browser alone. A set the
+        // browser brought (perhaps planted) never does, so a set id seen before a sign-in names nothing.
+        if (sibling) rememberSet(forwardedSets, oldSetId, setId);
+      }
       accountSets.set(setId, order);
       for (const x of order) {
         const s = x === sid ? undefined : sessions.get(x);
         if (s) s.setId = setId;
       }
       sessions.set(sid, { login, expires: until, signals: [], setId, account });
+      if (pendingKey) rememberSet(setsByPending, pendingKey, setId);
+      // The other tabs' sign-ins are still outstanding: keep their ids, and drop only this one.
+      const left = (pending?.ids ?? []).filter((id) => id !== login.requestId);
+      const nextPending = left.length
+        ? cookie('wsfed_pending', sealed({ ids: left, set: setId }), { path: replyPath(rp), maxAge: 600, sameSite: 'None' })
+        : clearPending;
+      if (existing) {
+        await receiver?.untrack(existing.sid);
+        tell(existing.sid, 'replaced', {});
+      }
       await receiver?.track(sid, login, new Date(until));
       console.log(`signed in ${login.nameId} (assertion ${login.assertionId}, WS-Trust ${login.trustVersion}); ${order.length} account(s) in this browser`);
-      const longest = Math.max(...order.map((x) => sessions.get(x)?.expires ?? 0));
+      const finalOrder = accountSets.get(currentSet(setId) ?? setId) ?? order;
+      const longest = Math.max(...finalOrder.map((x) => sessions.get(x)?.expires ?? 0));
       const maxAge = Math.floor((longest - Date.now()) / 1000);
       res.writeHead(303, { location: `/u/${account}/`, 'set-cookie': [
-        clearPending,
+        nextPending,
         cookie('aset', setId, { maxAge }),
         cookie('wsfed_cleanup', sealed({ set: setId }), { path: replyPath(rp), maxAge, sameSite: 'None' }),
       ], 'cache-control': 'no-store' });
@@ -768,15 +853,18 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
-  if (url.pathname === '/attribute-protected') {
-    return enforce(req, res, { action: 'read', resourceType: 'attribute-protected', resourceId: 'attr1' });
+  // The protected pages. Under /u/<a>/ they decide for THAT account; at the top level only when the
+  // browser holds exactly one account, since any other choice would decide for someone the tab is not.
+  const path = here ? sub! : scoped ? undefined : url.pathname;
+  if (path === '/attribute-protected') {
+    return enforce(req, res, { action: 'read', resourceType: 'attribute-protected', resourceId: 'attr1' }, here, path);
   }
-  const order = /^\/orders\/([^/]+)$/.exec(url.pathname);
+  const order = path ? /^\/orders\/([^/]+)$/.exec(path) : null;
   if (order?.[1]) {
     const action = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
-    return enforce(req, res, { action, resourceType: 'order', resourceId: decodeURIComponent(order[1]) });
+    return enforce(req, res, { action, resourceType: 'order', resourceId: decodeURIComponent(order[1]) }, here, path!);
   }
-  if (url.pathname === '/pep-status' && method === 'GET') {
+  if ((url.pathname === '/pep-status' || (here && sub === '/pep-status')) && method === 'GET') {
     const answer = await pepStatusAnswer(
       accountsOf(req).length > 0,
       async () => statusMap((await relyingParty().catch(() => undefined))?.pep()),
@@ -789,17 +877,25 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
 /**
  * 401 when this browser has no signed-in account. Otherwise the PEP's status: 200 only for a Permit,
- * 403 for a Deny or any failure, a thrown one included (`protectedAnswer`). The first account in the browser's set is the one decided.
+ * 403 for a Deny or any failure, a thrown one included (`protectedAnswer`). The account decided is the
+ * one the `/u/<a>/` URL names; at the top level, the browser's only account. With several accounts and
+ * no account in the URL, 300 and a link per account: nobody is decided for by guessing.
  */
-async function enforce(req: IncomingMessage, res: ServerResponse, access: AccessRequest): Promise<void> {
-  const who = accountsOf(req)[0];
-  if (!who) return send(res, 401, page('Sign in', '<h1>Sign in</h1><p>Sign in to continue.</p>'));
+async function enforce(req: IncomingMessage, res: ServerResponse, access: AccessRequest,
+  scoped: { sid: string; session: Session } | undefined, path: string): Promise<void> {
+  const all = scoped ? [scoped] : accountsOf(req);
+  if (!all.length) return send(res, 401, page('Sign in', '<h1>Sign in</h1><p>Sign in to continue.</p>'));
+  if (all.length > 1) {
+    const links = all.map(({ session: a }) => `<li><a href="/u/${esc(a.account)}${esc(path)}">${esc(usernameOf(a.login))}</a></li>`).join('');
+    return send(res, 300, page('Choose an account', `<h1>Choose an account</h1><p>Several people are signed in here. Open this page as:</p><ul>${links}</ul>`));
+  }
+  const who = all[0]!;
   const answer = await protectedAnswer(
     access,
     async () => (await relyingParty()).decideSession(receiver, who.sid, who.session.login, access),
     (err) => console.error(`the PEP could not decide ${access.action} on ${access.resourceType}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`),
   );
-  return send(res, answer.status, page(answer.title, `${userMenu(who.session.login)}${answer.html}`));
+  return send(res, answer.status, page(answer.title, `${userMenu(who.session.login)}${answer.html}`, `/u/${who.session.account}`));
 }
 
 const server = http.createServer((req, res) => {

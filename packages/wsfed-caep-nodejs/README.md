@@ -162,6 +162,17 @@ await signals.untrack(session.id);
 - **Several processes.** The default `MemorySessionIndex` is one process's memory. Give every process the same `sessionIndex` (a table, Redis), and run the receiver in one of them, so an event ends sessions wherever they were created.
 - **Authentication.** Use `tls.cert`/`tls.key` (mutual TLS), or `headers()` to supply an `authorization` header for a transmitter that wants a token.
 
+## Concurrency and sharing
+
+Make one `RelyingParty` and one `SignalsReceiver` when the application starts, and share them across every request. Node runs them on one thread, but their operations interleave at every `await`, and they are written for that:
+
+- **`RelyingParty`** may serve any number of concurrent sign-ins. `login()` and `handleReply()` keep no per-person state on the object; what belongs to one browser (the request `id`) is the caller's to keep with that browser, and `handleReply()` checks it. Its replay cache records an assertion once, so of any number of concurrent replies carrying one assertion exactly one is accepted. A `ReplayCache` of your own must keep that: `checkAndRecord` is atomic.
+- **`SignalsReceiver`** may be shared by every request: `track()` and `untrack()` from any number of sign-ins and sign-outs at once. Add Subject and Remove Subject for one person run one at a time, each deciding from the session index as it is at its turn, so the stream follows whether the person still has a session here. `start()` is re-entrant (concurrent calls share one start), `stop()` during a start wins, and `stop()` then `start()` while a poll is in flight leaves one poll loop. Sessions tracked before `start()` get their Add Subject when it starts.
+- **`MemorySessionIndex` and `MemoryReplayCache`** are one process's memory, safe under concurrent use within that process. Several processes need one shared index and replay cache (a table, Redis); a `SessionIndex` of your own is called concurrently and must tolerate it.
+- **Per browser, never shared:** the `WsFedLogin` a sign-in resolves to, and the request `id` kept until the browser returns. Keep each in that browser's own session; never in a process-wide "current user".
+
+The tests named `concurrency:` hold these, and the demo's: many people signing in at once in separate browsers, one assertion presented many times at once, the stores under concurrent use, a session-revoked event about one person leaving another signed in, and the receiver's start, stop and subject calls.
+
 ## Errors
 
 Every failure is a `WsFedError` with a `code`: `config`, `metadata`, `message` (not a sign-in response this relying party reads), `xml`, `signature`, `validation`, `replay`, `decryption` or `ssf` (the Shared Signals transmitter or stream). Log the message; tell the person only that sign-in failed.

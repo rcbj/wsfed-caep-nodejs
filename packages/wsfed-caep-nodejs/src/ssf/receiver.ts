@@ -19,6 +19,16 @@
 //
 // The poll loop is this module's own timer: it is the receiver, and polling is what an RFC 8936
 // receiver does. stop() ends it.
+//
+// CONCURRENCY. One receiver is shared by every request of the process. Node runs it on one thread, but
+// its operations interleave at every await, so:
+//   - start() is re-entrant: concurrent calls share one start, and a stop() during a start wins;
+//   - every start() and stop() begins a new generation, and a poll loop of an older generation never
+//     arms another timer, so stop() then start() while a poll is in flight leaves one loop;
+//   - Add Subject and Remove Subject for one subject are serialised, and each call decides at its turn
+//     from the session index as it is then, so the last call for a person matches whether they still
+//     have a session here;
+//   - a session tracked while the receiver is not running is remembered, and start() adds its subject.
 
 import { WsFedError } from '../errors.ts';
 import { send, type BackChannelOptions } from '../http.ts';
@@ -39,6 +49,8 @@ export function trimTrailingSlashes(s: string): string {
 }
 
 const POLL_METHOD = 'urn:ietf:rfc:8936';
+/** At most this many sessions are held for Add Subject while the receiver is not running. */
+const MAX_HELD = 10_000;
 
 /** One verified event, as handed to the application. */
 export interface SignalEvent {
@@ -133,6 +145,14 @@ export class SignalsReceiver {
   #keysAt = 0;
   #timer: NodeJS.Timeout | undefined;
   #running = false;
+  /** The start in progress, shared by concurrent start() calls. */
+  #starting: Promise<void> | undefined;
+  /** Bumped by every start() and stop(): a loop or a start of an older generation stands down. */
+  #generation = 0;
+  /** The tail of each subject's Add/Remove calls, so the calls for one subject run one at a time. */
+  readonly #subjectTails = new Map<string, Promise<void>>();
+  /** Sessions tracked while the receiver was not running: their subjects are added at start(). */
+  readonly #beforeStart = new Map<string, TrackedSession>();
   #ack: string[] = [];
   #errs: Record<string, { err: string; description: string }> = {};
   readonly #handlers = new Map<string, Array<(e: SignalEvent) => void | Promise<void>>>();
@@ -316,12 +336,28 @@ export class SignalsReceiver {
     return found;
   }
 
-  /** Finds the transmitter and the stream, then polls until stop(). */
-  async start(): Promise<void> {
-    if (this.#running) return;
-    this.#config = await this.#discover();
+  /**
+   * Finds the transmitter and the stream, then polls until stop(). Concurrent calls share one start; a
+   * call while running returns at once. A stop() before the start finishes wins: the receiver stays
+   * stopped.
+   */
+  start(): Promise<void> {
+    if (this.#running) return Promise.resolve();
+    this.#starting ??= this.#startNow(++this.#generation).finally(() => {
+      this.#starting = undefined;
+    });
+    return this.#starting;
+  }
+
+  async #startNow(generation: number): Promise<void> {
+    const config = await this.#discover();
+    if (generation !== this.#generation) return;
+    this.#config = config;
     await this.#jwks(true);
-    this.#stream = await this.#ensureStream();
+    if (generation !== this.#generation) return;
+    const stream = await this.#ensureStream();
+    if (generation !== this.#generation) return;
+    this.#stream = stream;
     if (!this.#stream.delivery?.endpoint_url) throw new WsFedError('ssf', 'the stream has no poll endpoint_url');
     if (this.#pep) {
       const state = this.#streamState(this.#stream);
@@ -336,19 +372,28 @@ export class SignalsReceiver {
       const application = this.#pep.config()?.application;
       if (application) await this.#sendSubject(true, { format: 'opaque', id: application });
     }
-    void this.#loop();
+    // The people who signed in before the receiver was running: their Add Subject was held back.
+    const held = [...this.#beforeStart.values()];
+    this.#beforeStart.clear();
+    for (const session of held) await this.#subjectCall(true, session);
+    if (generation !== this.#generation) return;
+    void this.#loop(generation);
   }
 
-  /** Stops polling. A stopped receiver hears nothing: the PEP is told the stream is down. */
+  /**
+   * Stops polling, and cancels a start in progress. A stopped receiver hears nothing: the PEP is told
+   * the stream is down.
+   */
   stop(): void {
+    this.#generation += 1;
     this.#running = false;
     this.#reportPepStream('down');
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
   }
 
-  async #loop(): Promise<void> {
-    if (!this.#running) return;
+  async #loop(generation: number): Promise<void> {
+    if (!this.#running || generation !== this.#generation) return;
     let delay = this.#o.pollIntervalMs;
     try {
       const more = await this.pollOnce();
@@ -357,7 +402,9 @@ export class SignalsReceiver {
       this.#o.log.warn(`ssf: poll failed: ${(err as Error).message}`);
       delay = Math.min(this.#o.pollIntervalMs * 4, 60_000);
     }
-    if (this.#running) this.#timer = setTimeout(() => void this.#loop(), delay);
+    // A stop(), or a stop() and start(), while that poll was in flight began another generation: this
+    // loop stands down rather than arm a second timer beside the new loop's.
+    if (this.#running && generation === this.#generation) this.#timer = setTimeout(() => void this.#loop(generation), delay);
   }
 
   #inflight: Promise<boolean> | undefined;
@@ -485,20 +532,55 @@ export class SignalsReceiver {
   }
 
   async #forget(localId: string): Promise<void> {
+    this.#beforeStart.delete(localId);
     const session = await this.#index.take(localId);
     if (!session) return;
-    const others = session.person ? await this.#index.byPerson(session.person)
-      : session.email ? await this.#index.byEmail(session.email) : [];
-    if (!others.length) await this.#subjectCall(false, session);
+    await this.#subjectCall(false, session);
   }
 
-  /** Add Subject or Remove Subject for a tracked person. Never retried, never an error to the caller. */
+  /** The sessions the index still holds for this session's person (by subject, else email). */
+  async #othersOf(session: TrackedSession): Promise<string[]> {
+    if (session.person) return await this.#index.byPerson(session.person);
+    if (session.email) return await this.#index.byEmail(session.email);
+    return [];
+  }
+
+  /**
+   * Add Subject or Remove Subject for a tracked person. Never retried, never an error to the caller.
+   * The calls for one subject run one at a time, and each decides when its turn comes: an Add only while
+   * the person still has a session here, a Remove only when they have none. Without that, a sign-out and
+   * a sign-in of the same person at once could send Remove after Add (or decide Remove from a stale
+   * read), and leave the stream without a person who is signed in.
+   */
   async #subjectCall(add: boolean, session: TrackedSession): Promise<void> {
-    if (!this.#addSubjects || !this.#running) return;
+    if (!this.#addSubjects) return;
+    if (!this.#running) {
+      // Held for start(), which adds it. A Remove needs nothing: the subject was never added.
+      if (add) {
+        if (this.#beforeStart.size >= MAX_HELD && !this.#beforeStart.has(session.localId)) {
+          this.#beforeStart.delete(this.#beforeStart.keys().next().value!);
+        }
+        this.#beforeStart.set(session.localId, session);
+      }
+      return;
+    }
     const issuer = this.#config?.issuer ?? '';
     const subject = subjectForSession(session, issuer);
     if (!subject) return;
-    await this.#sendSubject(add, subject);
+    const key = JSON.stringify(subject);
+    const previous = this.#subjectTails.get(key) ?? Promise.resolve();
+    const mine = previous.then(async () => {
+      const present = (await this.#othersOf(session)).length > 0;
+      if (add === present) await this.#sendSubject(add, subject);
+    }).catch((err: unknown) => {
+      this.#o.log.error(`ssf: a subject call failed: ${(err as Error).message}`);
+    });
+    this.#subjectTails.set(key, mine);
+    try {
+      await mine;
+    } finally {
+      if (this.#subjectTails.get(key) === mine) this.#subjectTails.delete(key);
+    }
   }
 
   /** Add Subject or Remove Subject for `subject` on this stream, once. Counted, never thrown. */
