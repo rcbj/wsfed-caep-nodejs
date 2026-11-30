@@ -129,7 +129,7 @@ The receiver reports the stream to the PEP: `requested` when the policy event is
 
 ## Operate it
 
-`pep.status()` holds no secret: name, mode, application, whether it is registered and running, whether it holds a policy, the sync token, decision counters, the key thumbprint, the last error, `pdpUrl`, `eventStream`, and `eventsReceived`. The demo's `GET /live-status` includes that map under `pep` when a PEP is configured. `GET /pep-status` returns it alone, or `{"configured":false}`.
+`pep.status()` holds no secret: name, mode, application, whether it is registered and running, whether it holds a policy, the sync token, decision counters, the key thumbprint, the last error, `pdpUrl`, `eventStream`, and `eventsReceived`. The demo's `GET /live-status` includes that map under `pep` when a PEP is configured. `GET /pep-status` returns it alone, or `{"configured":false}`, to a signed-in browser, and 401 otherwise.
 
 ## Credentials
 
