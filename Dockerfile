@@ -4,7 +4,8 @@
 #
 # `docker build --target test` runs the suite in the Node image. That stage is not a parent of the
 # demo image, so `docker build .` and `docker compose build` do not run it.
-# The demo image compiles the library, then keeps the compiled library, its two runtime dependencies,
+# The demo image compiles the library, then keeps the compiled library, its runtime dependencies
+# (xml-crypto, @xmldom/xmldom, and iya-pep),
 # the demo (Node runs server.ts as it is), and the sources `node scripts/configure-iya-sts.ts` needs.
 # The iya-sts listener CA trust chain IS in the image: idpCa's file, demo/generated/idp-ca.pem, which
 # the install script (scripts/configure-iya-sts.ts) wrote before the build. The key pair and both
@@ -21,8 +22,8 @@ RUN npm ci --workspaces --include-workspace-root --ignore-scripts
 RUN apk add --no-cache openssl
 COPY packages/wsfed-caep-nodejs packages/wsfed-caep-nodejs
 COPY scripts scripts
-COPY demo/wsfed.json demo/
-RUN npm test
+COPY demo/wsfed.json demo/access.ts demo/
+RUN node scripts/ensure-iya-pep.mjs && npm test
 
 FROM node:26.12.1-alpine AS build
 WORKDIR /src
@@ -33,6 +34,10 @@ RUN npm ci --workspaces --include-workspace-root --ignore-scripts
 COPY packages/wsfed-caep-nodejs/tsconfig.json packages/wsfed-caep-nodejs/
 COPY packages/wsfed-caep-nodejs/src packages/wsfed-caep-nodejs/src
 RUN npm run build -w packages/wsfed-caep-nodejs
+# iya-pep's dist: --ignore-scripts skipped its prepare. This builds the commit the lockfile names,
+# and the runtime stage copies dist alone; no other package's install scripts run.
+COPY scripts/ensure-iya-pep.mjs scripts/
+RUN node scripts/ensure-iya-pep.mjs && test -f node_modules/iya-pep/dist/index.js
 
 FROM node:26.12.1-alpine
 ENV NODE_ENV=production
@@ -42,6 +47,7 @@ COPY packages/wsfed-caep-nodejs/package.json packages/wsfed-caep-nodejs/
 COPY demo/package.json demo/
 RUN npm ci --omit=dev --workspaces --include-workspace-root --ignore-scripts && npm cache clean --force
 COPY --from=build /src/packages/wsfed-caep-nodejs/dist packages/wsfed-caep-nodejs/dist
+COPY --from=build /src/node_modules/iya-pep/dist node_modules/iya-pep/dist
 COPY scripts/redirects.mjs scripts/trust-chain.mjs scripts/configure-iya-sts.ts scripts/
 COPY packages/wsfed-caep-nodejs/src packages/wsfed-caep-nodejs/src
 # The demo, and with it idpCa's file: demo/generated/idp-ca.pem, the iya-sts listener CA trust chain
@@ -52,6 +58,9 @@ COPY packages/wsfed-caep-nodejs/src packages/wsfed-caep-nodejs/src
 # chain, so a fresh clone and CI still build; naming the file, or a glob that matches nothing, fails
 # the build in both builders. It comes last, so a new chain rebuilds nothing else.
 COPY demo demo
+# The install script, run in this image, makes the PEP key and decrypts the realm-issued
+# Shared Signals client key. Both use openssl. The password never appears on the command line.
+RUN apk add --no-cache openssl
 USER node
 EXPOSE 3000
 # PORT defaults to 3000 so a run that does not set it (the CI demo job) is still healthy.

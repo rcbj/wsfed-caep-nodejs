@@ -1,6 +1,6 @@
 # wsfed-caep-nodejs
 
-A **WS-Federation relying party** for server-side Node.js applications, written in TypeScript and usable from JavaScript, and a demo app built on it. It sends the browser to the identity provider with `wsignin1.0`, asking for a **SAML 2.0 assertion**, receives the WS-Trust response at the reply URL, validates the assertion strictly and decrypts it when it is encrypted, and handles `wsignout1.0` and `wsignoutcleanup1.0`. A **CAEP and RISC receiver** (OpenID Shared Signals) ends the application's sessions when the identity provider revokes them. `"signals": false` turns that off. The default is on. Sign-in is unchanged. The relying party does not start a receiver; the demo does not start one when the flag is false. It depends on `xml-crypto` and `@xmldom/xmldom` only.
+A **WS-Federation relying party** for server-side Node.js applications, written in TypeScript and usable from JavaScript, and a demo app built on it. It sends the browser to the identity provider with `wsignin1.0`, asking for a **SAML 2.0 assertion**, receives the WS-Trust response at the reply URL, validates the assertion strictly and decrypts it when it is encrypted, and handles `wsignout1.0` and `wsignoutcleanup1.0`. A **CAEP and RISC receiver** (OpenID Shared Signals) ends the application's sessions when the identity provider revokes them. `"signals": false` turns that off. The default is on. Sign-in is unchanged. The relying party does not start a receiver; the demo does not start one when the flag is false. An optional `pep` section embeds iya-sts's remote PEP ([Using the remote PEP](docs/remote-pep.md)). It depends on `xml-crypto`, `@xmldom/xmldom`, and `iya-pep` (`github:rcbj/iya-pep-nodejs#develop`). The engine is loaded only when a `pep` section is present. It is not vendored.
 
 It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/ws-federation.html)'s WS-Federation identity provider, and follows [`saml2-sp-nodejs`](https://github.com/rcbj/saml2-sp-nodejs)'s layout: the same thing, with WS-Federation in place of the SAML 2.0 HTTP bindings.
 
@@ -30,6 +30,12 @@ docker compose up --build
 
 Open <http://localhost:3000> and sign in as `wsfed-demo-user`. Unless `WSFED_DEMO_USER_PASSWORD` sets its password, iya-sts generates one, and the install script writes it to `demo/generated/wsfed-demo-user.password` (created mode 0600) and prints only that path, never the password. See [Running the demo](docs/demo.md) and [Setting up iya-sts](docs/configure.md).
 
+## Embedded PEP
+
+With an `ssf` block and signals on, the install script has the realm issue the receiver a TLS client certificate (`POST /admin-api/applications/issue-tls-client-certificate`, `keyAlg` `ec-p256`). The key is `demo/generated/ssf-client.key` (0600, decrypted with openssl, never printed) and the leaf and chain are `demo/generated/ssf-client.crt`. A re-run keeps a certificate the application still holds. Earlier versions pinned the relying party's self-signed certificate; those pins are removed by its SHA-256. A missing anchor, or a 403, does not stop the run.
+
+`--pep [central|local]` (a bare `--pep` is `local`) also creates the PEP's service account `pep-wsfed-demo`, makes `demo/generated/pep-key.pem` (0600), binds it to the realm, adds the catalogue row `subject.acr` → `urn:example:acr`, enforces the application's own policy, and writes a `pep` section. The realm root is never touched. The display name stays `wsfed-caep-nodejs demo`. Whenever a test user exists, the script gives that user `attr1=abc123`. `GET /attribute-protected` permits that value. `GET /orders/42` permits a sign-in that carried an `acr`. Signed out, both pages are 401. A Permit is 200. A Deny and Unavailable are 403. [docs/remote-pep.md](docs/remote-pep.md) has the details.
+
 ## The iya-sts trust chain (`idpCa`)
 
 `idpCa` in `demo/wsfed.json` names the iya-sts TLS listener CA trust chain the library trusts when it reads the identity provider's metadata over HTTPS and calls the Shared Signals transmitter. The default is `generated/idp-ca.pem`, relative to `demo/`. The value may also be the PEM itself. The library trusts every certificate in it, in addition to Node's own store, and still checks the host name against the listener certificate's subjectAltName.
@@ -50,7 +56,9 @@ The unit suite is one image. It does not run as part of `docker build .` or `doc
 docker build --target test .
 ```
 
-`python3 scripts/live_iya_sts.py` is the live half, on the host's Python. It starts a fresh iya-sts in memory mode unless `IYA_STS_URL` is already set (`IYA_STS_IMAGE` names an iya-sts image to start instead of building `main`). It copies this checkout to a scratch build context, builds the demo image there and runs the install script `node scripts/configure-iya-sts.ts` inside it, which writes the key pair, the IdP metadata and the `idpCa` chain into the context's `demo/generated`. Then it builds the demo image again, checks the image carries the chain and nothing else from `demo/generated`, and starts it with only the key, the certificate and the IdP metadata mounted, one file each. It never rewrites `idpCa` or fetches the CA for the demo. Do not run node or npm on the host. `LIVE_STS_PORT` (default 18551) and `LIVE_DEMO_PORT` (default 18651) choose the ports. The script signs in, emits credential-change, then session-revoked, and requires `GET /live-status` to show both. That JSON is `signedIn`, `subject`, `receiver`, and `events` of `type` and `jti`. It has no tokens. session-revoked leaves `signedIn` false.
+`python3 scripts/live_iya_sts.py` is the live half, on the host's Python. It starts a fresh iya-sts in memory mode unless `IYA_STS_URL` is already set (`IYA_STS_IMAGE` names an iya-sts image to start instead of building `main`). It copies this checkout to a scratch build context, builds the demo image there and runs the install script `node scripts/configure-iya-sts.ts` inside it, with `demo/generated` and `demo/wsfed.json` mounted, which writes the key pair, the IdP metadata, the `idpCa` chain, and, when signals are on, the realm-issued Shared Signals client identity. Then it builds the demo image again, checks the image carries the chain and nothing else from `demo/generated`, and starts it with the key, the certificate, the IdP metadata, and that client identity when it was written, one file each. It never rewrites `idpCa` or fetches the CA for the demo. Do not run node or npm on the host. `LIVE_STS_PORT` (default 18551) and `LIVE_DEMO_PORT` (default 18651) choose the ports. The script signs in, emits credential-change, then session-revoked, and requires `GET /live-status` to show both. That JSON is `signedIn`, `subject`, `receiver`, and `events` of `type` and `jti`. It has no tokens. session-revoked leaves `signedIn` false.
+
+`--pep` (or `LIVE_PEP=1`) configures with `--pep central`, writes `demo/wsfed.pep-local.json`, mounts `pep-key.pem`, and checks central against local: both protected pages, then a policy change that arrives as `pep-policies-changed` (`via` is `event`). The result adds `pep.central` and `pep.local`. `scripts/live_ui.py` uses 18561 and 18661. `scripts/live_authzen.py` uses 18571 and 18671 and does not start iya-sts when this repository has no AuthZEN table.
 
 iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id. The CAEP session-revoked subject names the sign-on session, so the index finds nobody. The demo ends its one session from the event handler, as the Java demo does in `Demo.java`.
 
@@ -65,6 +73,62 @@ npm run build
 ```
 
 Branch from `develop`. See [Development and releases](docs/development.md).
+
+## Credentials
+
+Every credential the library, the demo and its scripts use. Paths are relative to `demo/`. No script prints a key, a password or a secret: only paths. [docs/remote-pep.md](docs/remote-pep.md#credentials) is the PEP's half of this section.
+
+### The application's own credentials
+
+These are the relying party's own credentials, for its WS-Federation registration and sign-in and for its Shared Signals stream.
+
+| Credential | What it is | Made or issued by | Where it lives | Used for | How iya-sts learns of it | Rotation |
+|---|---|---|---|---|---|---|
+| WS-Federation key pair | An RSA key and a self-signed certificate. | `node scripts/configure-iya-sts.ts`, or `npm run generate-keys`, inside the demo image. The script does not run node on the host for the live suite. | `privateKey` → `generated/rp.key` and `certificate` → `generated/rp.crt`. | Decrypting encrypted assertions. It is also the receiver's TLS client identity when the configuration names no `ssf.clientCertificate`. | The registration is the realm and the reply URL. The install script writes `generated/rp-metadata.xml` and does not upload it. Earlier versions pinned this certificate for Shared Signals; the current one removes that. | Run `generate-keys` again inside the image, then the install script, then restart the demo. |
+| Shared Signals client certificate | An EC P-256 key and a TLS client certificate (`clientAuth`, `urn:sts:application:<realm>`), with its chain. | iya-sts's realm tls-client Issuing CA, through `POST /admin-api/applications/issue-tls-client-certificate` (`keyAlg` `ec-p256`), whenever signals are on. The one-time key is decrypted with openssl. `WSFED_SSF_CLIENT_KEY_PASSWORD` is never printed. | `ssf.clientKey` → `generated/ssf-client.key` (0600) and `ssf.clientCertificate` → `generated/ssf-client.crt` (leaf, then chain). | Mutual TLS on every call the receiver makes to `/ssf/*`. | iya-sts issued it, and the application's record lists it. | Delete the two files, then run the install script again and restart the demo. A re-run keeps a certificate the application still holds. |
+| Fallback: the WS-Federation key pair at `/ssf/*` | The row above's key pair, presented when `ssf.clientCertificate` and `ssf.clientKey` are absent. | (as above) | (as above) | Mutual TLS at `/ssf/*`. | Only if an administrator trusts that self-signed certificate. The install script no longer sets this up. | (as above) |
+| Test user's password | The password of `wsfed-demo-user` (`--test-user`). | `WSFED_DEMO_USER_PASSWORD` when set; otherwise iya-sts generates one. | `generated/wsfed-demo-user.password` (0600), written only when iya-sts generated it. Only the path is printed. | Signing in at iya-sts's sign-in page. | It is iya-sts's directory entry. | Set `WSFED_DEMO_USER_PASSWORD` and run the install script again. |
+| `attr1` | The realm's custom attribute, value `abc123` on the test user. | The install script, whenever a test user exists. Defining it uses `admin:read admin:security`. | iya-sts's directory. | `GET /attribute-protected`. | The attribute policy and the user's entry. | Run the install script again. |
+| Session cookies | HMAC over `aset` (the account set) and `wsfed_pending` (the outstanding sign-in). | The demo, 32 random bytes, or `SESSION_SECRET`. | Memory only. | The browser's account set. | It doesn't. | Every restart, unless `SESSION_SECRET` is set. |
+
+The live script makes its own users and passwords for each run and keeps them in memory. They reach containers as `-e NAME`.
+
+### The embedded PEP's credentials
+
+The PEP is a separate client of iya-sts. [docs/remote-pep.md](docs/remote-pep.md#credentials) has the details.
+
+| Credential | What it is | Made or issued by | Where it lives | Used for | Rotation |
+|---|---|---|---|---|---|
+| The PEP's service account | `pep-wsfed-demo` (`--pep-name`): a service account with no password, owned by `admin-write`, a member of `remote-peps`. | The install script (`--pep`), only when it does not exist. | iya-sts's directory; the `pep` section's `name`. | Being the PEP. | Kept on every run. |
+| The PEP's key | An EC P-256 key. | `openssl genpkey` inside the install script. Only its certificate request is sent. | `pep.assertionKey` → `generated/pep-key.pem` (0600). Never printed and never in the image. | Signing the PEP's assertion and its DPoP proofs. | `--pep` keeps an existing key. Delete the file and run `--pep` again to replace it. |
+
+The library refuses a PEP key whose thumbprint is the relying party's `privateKey` or the receiver's TLS client key, including `ssf.clientKey`.
+
+### Install-time only
+
+| Credential | What it is | Where it lives | Used for |
+|---|---|---|---|
+| The management client's secret | The secret of iya-sts's `sts-api-client`. | `ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET`, in the environment of `scripts/configure-iya-sts.ts`. Never written to a file or printed. | `client_credentials` with `admin:read admin:write`. A second token, `admin:read admin:security`, is minted only for the call that defines `attr1`. |
+
+Neither the demo nor the library ever sees this secret.
+
+### Trust material
+
+All of it is public.
+
+| What | Where | What it verifies |
+|---|---|---|
+| iya-sts's listener CA chain | `idpCa` → `generated/idp-ca.pem`, written on every run and copied into the demo image. | iya-sts's TLS certificate, for metadata, Shared Signals, and the PEP (`tlsCa` defaults to `idpCa`). |
+| The identity provider's metadata | `idpMetadata` → `generated/idp-metadata.xml`. | The signature on every security token. |
+| The transmitter's JWKS | Fetched at run time from `jwks_uri`. | The signature on every Security Event Token. |
+| The relying party's metadata | `generated/rp-metadata.xml`. | Nothing here. It is for an identity provider that wants this relying party's encryption certificate. |
+
+### Development and product iya-sts
+
+- **Realm-issued certificates work in both modes.** A certificate iya-sts issues chains to its Service Root. Nothing has to be pinned in the process-wide client-certificate trust store.
+- **Why not pin the RP's certificate.** That trust store is process-wide. A self-signed certificate added there is trusted for every realm and ties the Shared Signals identity to the WS-Federation key pair. The install script has the realm issue a certificate and removes the anchor earlier versions added.
+- **Development checks fewer passwords.** iya-sts's development sign-in page checks no password: the username is the identity. Product checks the test user's password.
+- **The PEP's credential is the same in both modes:** its certified key and the `remote-peps` membership.
 
 ## License
 

@@ -1,6 +1,6 @@
 # wsfed-caep-nodejs
 
-A **WS-Federation relying party** for server-side Node.js applications: the passive requestor profile of WS-Federation 1.2 (`wsignin1.0`, `wsignout1.0`, `wsignoutcleanup1.0`), with the token a **SAML 2.0 assertion**, validated strictly and decrypted when it is encrypted, and a **CAEP and RISC receiver** that ends the application's sessions when the identity provider says so. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Two runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto) and [`@xmldom/xmldom`](https://github.com/xmldom/xmldom). Everything else is `node:crypto` and `node:https`.
+A **WS-Federation relying party** for server-side Node.js applications: the passive requestor profile of WS-Federation 1.2 (`wsignin1.0`, `wsignout1.0`, `wsignoutcleanup1.0`), with the token a **SAML 2.0 assertion**, validated strictly and decrypted when it is encrypted, and a **CAEP and RISC receiver** that ends the application's sessions when the identity provider says so. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (`github:rcbj/iya-pep-nodejs#develop`, loaded only when a `pep` section is present). Everything else is `node:crypto` and `node:https`.
 
 **Documentation:** <https://rcbj.github.io/wsfed-caep-nodejs/> (guide, Shared Signals handlers, API reference)
 
@@ -58,7 +58,9 @@ const { RelyingParty } = require('wsfed-caep-nodejs');       // CommonJS, Node 2
 | `realm` | required | This relying party's realm: the `wtrealm` it sends, the audience every assertion must name, and its metadata's entityID. |
 | `replyUrl` | required | The reply URL (`wreply`): where the identity provider posts the token, and sends `wsignoutcleanup1.0`. |
 | `idpMetadata` | required | The identity provider's federation metadata: a file path, an `https` URL (plain `http` only to a loopback host), or the XML. Its entityID, passive requestor endpoint, token types and signing certificates are read from it. |
-| `privateKey`, `certificate` | — | An RSA key and its certificate (file paths relative to the configuration file, or the PEM). Encrypted assertions are decrypted with it, the metadata publishes it as the encryption key, and the Shared Signals receiver can present it as a TLS client certificate. WS-Federation itself signs nothing. |
+| `privateKey`, `certificate` | — | An RSA key and its certificate (file paths relative to the configuration file, or the PEM). Encrypted assertions are decrypted with it, the metadata publishes it as the encryption key, and the Shared Signals receiver presents it as a TLS client certificate when `ssf.clientCertificate` is unset. WS-Federation itself signs nothing. |
+| `ssf.clientCertificate`, `ssf.clientKey` | — | The receiver's own TLS identity, both or neither: PEM or a `file:` path. The install script fills them from `issue-tls-client-certificate`. |
+| `pep` | — | The embedded remote PEP. Absent means no PEP. `mode` defaults to `local`. `pdpUrl` defaults to the identity provider's entityID. `application` defaults to the realm. `assertionKey` must not be `privateKey` or the receiver's TLS key. `httpStatus()` is 200 only for a Permit. |
 | `wantAssertionsEncrypted` | `false` | Refuse an assertion that is not encrypted. Needs the key pair. |
 | `requestTokenType` | `true` | Ask for a SAML 2.0 assertion with a `wreq` RequestSecurityToken naming its TokenType. Turn off only for an identity provider that refuses `wreq` and issues SAML 2.0 to this realm by itself. |
 | `idpCa` | — | PEM certificate(s) to trust for TLS to the identity provider (the metadata URL), in addition to node's own store. |
@@ -114,6 +116,18 @@ An `EncryptedAssertion`, or a bare `xenc:EncryptedData` in the `RequestedSecurit
 `SignalsReceiver` makes the application a Shared Signals receiver (OpenID SSF 1.0, poll delivery per RFC 8936). It has **one stream** at the identity provider, carrying CAEP session events and RISC account events about **every person** who uses the application. Each event is turned into the application's own sessions to end. WS-Federation's own sign-out reaches the relying party only through the browser (`wsignoutcleanup1.0`, an image load a browser may block); a CAEP event reaches it whether or not the browser is open.
 
 The default is on. `"signals": false` turns CAEP and RISC off. Sign-in is unchanged. The relying party does not start a receiver by itself; the application should not start one when `config.signals === false`. The property is omitted from the resolved configuration when the flag is on, so test `config.signals !== false`. Transmitter metadata is not required when the flag is false. The demo follows that.
+
+`ssfTlsClient(config)` is the receiver's certificate and key: the `ssf.clientCertificate` pair when it is set, otherwise the relying party's own key pair. Pass `pep: rp.pep()` when the configuration has a `pep` section. `addSubjects` defaults to true. When the PEP wants policy events, the receiver adds `{"format":"opaque","id":"<application>"}` at start and never removes it, and it reports the stream (`requested`, `excluded`, `down`, `none`).
+
+```ts
+const decision = await rp.decideSession(receiver, sessionId, login, {
+  action: 'read', resourceType: 'order', resourceId: '42',
+});
+// 200 only for a Permit. A Deny and Unavailable are 403. decideSession does not throw.
+res.writeHead(decision.httpStatus());
+```
+
+[Using the remote PEP](https://rcbj.github.io/wsfed-caep-nodejs/remote-pep.html) is the longer page. The root [README](https://github.com/rcbj/wsfed-caep-nodejs#credentials) lists the credentials.
 
 ```ts
 import { EVENT, RelyingParty, SignalsReceiver } from 'wsfed-caep-nodejs';

@@ -3,7 +3,9 @@
 /**
  * wsfed-caep-nodejs: a server-side WS-Federation relying party that accepts SAML 2.0 assertions, and a
  * CAEP and RISC receiver that ends its sessions. `"signals": false` turns the receiver off. The
- * relying party does not start one itself; the default is on. Sign-in does not change.
+ * relying party does not start one itself; the default is on. Sign-in does not change. A `pep`
+ * section embeds iya-sts's remote PEP; `decide` answers Unavailable when there is none, and
+ * `httpStatus()` is 200 only for a Permit.
  *
  * ```ts
  * import { RelyingParty } from 'wsfed-caep-nodejs';
@@ -18,8 +20,13 @@
 
 export { RelyingParty } from './relying-party.ts';
 export type { LoginOptions, LoginRequest, RelyingPartyOptions, ReplyOptions, ReplyRequest } from './relying-party.ts';
-export { readConfigFile, resolveConfig } from './config.ts';
+export { readConfigFile, resolveConfig, ssfTlsClient } from './config.ts';
 export type { ResolvedConfig, WsFedConfig } from './config.ts';
+export {
+  AUTHENTICATION_METHOD_CLAIM, NAME_CLAIM, POLICIES_CHANGED_EVENT, asDecision, buildPep, deny, jwkThumbprint,
+  pemThumbprint, pepSection, permit, propertyName, statusMap, subjectOf as pepSubjectOf, unavailable, usernameOf, wantsEvents,
+} from './pep.ts';
+export type { AccessRequest, EventStreamState, PepDecision, PepView, PolicyPep } from './pep.ts';
 export type { WsFedLogin } from './token.ts';
 export type { IdpMetadata } from './metadata.ts';
 export { MemoryReplayCache } from './replay.ts';
@@ -29,7 +36,7 @@ export type { WsFedErrorCode } from './errors.ts';
 export { createSelfSignedKeyPair } from './x509.ts';
 export type { KeyPair, KeyPairOptions } from './x509.ts';
 export { SignalsReceiver } from './ssf/receiver.ts';
-export type { SignalEvent, SignalsReceiverOptions } from './ssf/receiver.ts';
+export type { SignalEvent, SignalsReceiverOptions, SubjectsHealth } from './ssf/receiver.ts';
 export { MemorySessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE } from './ssf/session-index.ts';
 export type { SessionIndex, TrackedSession } from './ssf/session-index.ts';
 export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';

@@ -12,8 +12,9 @@ A **WS-Federation relying party** for **server-side** Node.js applications: the 
 - **Encryption**: `EncryptedAssertion`, AD FS's bare `EncryptedData`, `EncryptedID` and `EncryptedAttribute` decrypted with `node:crypto` (AES-GCM/CBC, RSA-OAEP; PKCS#1 v1.5 refused).
 - **Federation metadata both ways**: this relying party's written from its configuration, the identity provider's read from a file or a URL.
 - **CAEP and RISC**: an OpenID Shared Signals receiver that ends the application's sessions when the identity provider revokes a session or disables an account, whether or not the browser is open. `"signals": false` turns this off. The default is on. Sign-in is unchanged. The relying party does not start a receiver; the application, and the demo, should not start one when the flag is false.
+- **An embedded remote PEP**: ask iya-sts whether this sign-in may read or write a resource. `httpStatus()` is 200 only for a Permit. See [Using the remote PEP](remote-pep.md).
 
-It is TypeScript and works from JavaScript, needs no web framework, and depends on [`xml-crypto`](https://github.com/node-saml/xml-crypto) and [`@xmldom/xmldom`](https://github.com/xmldom/xmldom) only. It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/ws-federation.html)'s WS-Federation identity provider.
+It is TypeScript and works from JavaScript, needs no web framework, and depends on [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (`github:rcbj/iya-pep-nodejs#develop`, loaded only for a `pep` section). It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/ws-federation.html)'s WS-Federation identity provider.
 
 ## Install
 
@@ -32,6 +33,7 @@ The library fetches the identity provider's federation metadata (when `idpMetada
 - **[Configuration and API reference](reference.md):** every setting, the protocol, what is checked, encryption, errors and the API.
 - **[TypeScript API](api/)** (TypeDoc), generated from the source.
 - **[Setting up iya-sts](configure.md):** registering the relying party, and reading iya-sts's federation metadata into the library.
+- **[Using the remote PEP](remote-pep.md):** the embedded PEP, its key, and the demo's protected pages.
 - **[Running the demo](demo.md):** a complete application in one container.
 - **[Development and releases](development.md):** tests, CI, branches and versions.
 
