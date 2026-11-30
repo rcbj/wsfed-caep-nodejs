@@ -238,11 +238,33 @@ export function pepSection(config: ResolvedConfig): Record<string, unknown> | un
   return section;
 }
 
+type FromJson = (section: unknown, defaultPdpUrl: string, defaultApplication: string) => unknown;
+type UserFn = (id: string, properties: Record<string, unknown>) => unknown;
+type AccessFn = (action: string, resourceType: string, resourceId: string) => unknown;
+
+/**
+ * The package exports `create` / `Pep.create`, `fromJson`, `user` and `access`.
+ * `PepConfig.fromJson`, `Subject.user` and `Access.of` are the same calls under the earlier names.
+ */
 interface PepModule {
   Pep?: { create?: (config: unknown) => unknown };
-  PepConfig?: { fromJson?: (section: unknown, defaultPdpUrl: string, defaultApplication: string) => unknown };
-  Subject?: { user?: (id: string, properties: Record<string, unknown>) => unknown };
-  Access?: { of?: (action: string, resourceType: string, resourceId: string) => unknown };
+  create?: (config: unknown) => unknown;
+  PepConfig?: { fromJson?: FromJson };
+  fromJson?: FromJson;
+  Subject?: { user?: UserFn };
+  user?: UserFn;
+  Access?: { of?: AccessFn };
+  access?: AccessFn;
+}
+
+function fromJsonOf(engine: PepModule): FromJson | undefined {
+  const named = engine.PepConfig?.fromJson ?? engine.fromJson;
+  return typeof named === 'function' ? named : undefined;
+}
+
+function createOf(engine: PepModule): ((config: unknown) => unknown) | undefined {
+  const named = engine.Pep?.create ?? engine.create;
+  return typeof named === 'function' ? named : undefined;
 }
 
 let loaded: Promise<PepModule> | undefined;
@@ -251,7 +273,7 @@ let loaded: Promise<PepModule> | undefined;
 export function loadPep(): Promise<PepModule> {
   loaded ??= import('iya-pep').then((mod) => {
     const engine = mod as PepModule;
-    if (typeof engine.Pep?.create !== 'function' || typeof engine.PepConfig?.fromJson !== 'function') {
+    if (!createOf(engine) || !fromJsonOf(engine)) {
       throw new WsFedError('config', 'iya-pep is installed but does not export Pep.create and PepConfig.fromJson');
     }
     return engine;
@@ -277,10 +299,17 @@ function call(target: unknown, names: readonly string[], args: readonly unknown[
   return undefined;
 }
 
+/** `config()` on the wrapper. The package keeps the configuration on the object; a test double may use a method. */
+function configView(raw: object): PepView {
+  const value = (raw as { config?: unknown }).config;
+  const called = typeof value === 'function' ? (value as () => unknown)() : value;
+  return called && typeof called === 'object' ? called as PepView : {};
+}
+
 function wrap(raw: object): PolicyPep {
   return {
     keyThumbprint: () => String(call(raw, ['keyThumbprint', 'key_thumbprint'], []) ?? ''),
-    config: () => (call(raw, ['config'], []) ?? {}) as PepView,
+    config: () => configView(raw),
     start: () => call(raw, ['start'], []) as void | Promise<void>,
     stop: () => call(raw, ['stop'], []) as void | Promise<void>,
     decide: (subject, access) => call(raw, ['decide'], [subject, access]),
@@ -301,13 +330,13 @@ export async function buildPep(config: ResolvedConfig, issuer: string): Promise<
   const engine = await loadPep();
   let pepConfig: unknown;
   try {
-    pepConfig = engine.PepConfig!.fromJson!(section, issuer, config.realm);
+    pepConfig = fromJsonOf(engine)!(section, issuer, config.realm);
   } catch (err) {
     throw new WsFedError('config', detail(err), { cause: err });
   }
   let created: unknown;
   try {
-    created = await engine.Pep!.create!(pepConfig);
+    created = await createOf(engine)!(pepConfig);
   } catch (err) {
     throw new WsFedError('config', detail(err), { cause: err });
   }
@@ -331,8 +360,10 @@ export async function ask(pep: PolicyPep | undefined, login: WsFedLogin, access:
   try {
     const engine = (pep as PolicyPep & { engine?: PepModule }).engine;
     const subject = subjectOf(login);
-    const handedSubject = engine?.Subject?.user ? engine.Subject.user(subject.id, subject.properties) : subject;
-    const handedAccess = engine?.Access?.of ? engine.Access.of(access.action, access.resourceType, access.resourceId) : access;
+    const user = engine?.Subject?.user ?? engine?.user;
+    const accessOf = engine?.Access?.of ?? engine?.access;
+    const handedSubject = typeof user === 'function' ? user(subject.id, subject.properties) : subject;
+    const handedAccess = typeof accessOf === 'function' ? accessOf(access.action, access.resourceType, access.resourceId) : access;
     return asDecision(await pep.decide(handedSubject, handedAccess));
   } catch (err) {
     return unavailable(err instanceof Error && err.message ? err.message : 'the decision failed');

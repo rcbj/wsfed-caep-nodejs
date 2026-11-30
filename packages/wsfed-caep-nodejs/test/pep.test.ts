@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 //
-// The embedded PEP's wiring, without the engine: configuration, the subject, decisions when no pep
-// section is configured, and a receiver that reports stream state and the application subject.
-// A configured section loads iya-pep only then; when that package cannot be fetched the test says so.
+// The embedded PEP's wiring: configuration, the subject, decisions when no pep section is
+// configured, a receiver that reports stream state and the application subject, and the installed
+// iya-pep (a git install runs its prepare script and writes dist). The engine is not vendored.
 
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import {
   AUTHENTICATION_METHOD_CLAIM, MemorySessionIndex, NAME_CLAIM, POLICIES_CHANGED_EVENT, RelyingParty,
-  SignalsReceiver, asDecision, buildPep, deny, jwkThumbprint, pepSection, pepSubjectOf, permit, propertyName,
+  SignalsReceiver, asDecision, buildPep, deny, jwkThumbprint, pemThumbprint, pepSection, pepSubjectOf, permit, propertyName,
   resolveConfig, ssfTlsClient, unavailable, usernameOf, wantsEvents, type PolicyPep, type WsFedLogin,
 } from '../src/index.ts';
 
@@ -132,17 +132,50 @@ describe('the PEP subject and decisions', () => {
     const unsigned = await rp.decideSession(undefined, 'local', login({ sessionNotOnOrAfter: undefined }), { action: 'read', resourceType: 'order', resourceId: '42' });
     assert.equal(unsigned.why(), 'no signed-in session');
     assert.equal(unsigned.httpStatus(), 403);
-    let engine = false;
-    try {
-      const mod = await import('iya-pep') as { Pep?: { create?: unknown }; PepConfig?: { fromJson?: unknown } };
-      engine = typeof mod.Pep?.create === 'function' && typeof mod.PepConfig?.fromJson === 'function';
-    } catch {
-      engine = false;
-    }
-    if (!engine) {
-      const configured = resolveConfig({ ...base, pep: { name: 'pep-orders', mode: 'local', assertionKey: 'generated/pep-key.pem' } });
-      await assert.rejects(() => buildPep(configured, 'https://idp.example'), /iya-pep could not be loaded|does not export Pep\.create/);
-    }
+  });
+
+  it('builds the installed iya-pep, and refuses a key that is the relying party\'s', async () => {
+    const mod = await import('iya-pep') as {
+      Pep?: { create?: unknown };
+      create?: unknown;
+      fromJson?: unknown;
+      PepConfig?: { fromJson?: unknown };
+    };
+    assert.equal(typeof (mod.Pep?.create ?? mod.create), 'function');
+    assert.equal(typeof (mod.fromJson ?? mod.PepConfig?.fromJson), 'function');
+    const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+    const keyDir = mkdtempSync(join(tmpdir(), 'wsfed-pep-engine-'));
+    const keyPath = join(keyDir, 'pep.pem');
+    writeFileSync(keyPath, pem, { mode: 0o600 });
+    const local = await buildPep(resolveConfig({
+      ...base, pep: { name: 'pep-orders', mode: 'local', assertionKey: keyPath },
+    }), 'https://idp.example');
+    assert.ok(local);
+    assert.equal(local.keyThumbprint(), pemThumbprint(pem));
+    assert.equal(wantsEvents(local), true);
+    assert.equal(local.config().application, 'https://app.example/');
+    const held = asDecision(await local.decide(
+      { id: 'ada', properties: { acr: 'urn:example:acr' } },
+      { action: 'read', resourceType: 'order', resourceId: '42' },
+    ));
+    assert.equal(held.kind, 'unavailable');
+    assert.equal(held.httpStatus(), 403);
+    assert.match(held.why(), /no policy is held yet/);
+    const central = await buildPep(resolveConfig({
+      ...base, pep: { name: 'pep-orders', mode: 'central', assertionKey: keyPath },
+    }), 'https://idp.example');
+    assert.equal(wantsEvents(central!), false);
+    const cached = await buildPep(resolveConfig({
+      ...base, pep: { name: 'pep-orders', mode: 'central', assertionKey: keyPath, permitCacheMs: 1000 },
+    }), 'https://idp.example');
+    assert.equal(wantsEvents(cached!), true);
+    await assert.rejects(() => buildPep(resolveConfig({
+      ...base,
+      privateKey: fixture('rp.key'),
+      certificate: fixture('rp.crt'),
+      pep: { name: 'pep-orders', mode: 'local', assertionKey: fixture('rp.key') },
+    }), 'https://idp.example'), /pep\.assertionKey is the relying party's privateKey/);
   });
 
   it('wants policy events in local mode or with a permit cache, and refuses the receiver\'s own key', () => {
