@@ -59,20 +59,20 @@ Only an application that already restricts `ssfAllowedEvents` needs `urn:iya:sts
 The PEP is optional, as it is in the Rust library (its `pep` feature). `iya-pep` is an **optional peer dependency** of `wsfed-caep-nodejs`, pinned to one commit, never a branch:
 
 ```json
-"peerDependencies": { "iya-pep": "github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34" },
+"peerDependencies": { "iya-pep": "github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e" },
 "peerDependenciesMeta": { "iya-pep": { "optional": true } }
 ```
 
 npm does not install an optional peer, so a relying party without a PEP fetches nothing from GitHub and works as before. To enable the PEP, install that commit in the application:
 
 ```sh
-npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34
+npm install github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e
 ```
 
 The library's own tests and the demo (`demo/package.json`) depend on the same commit, and the lockfile pins it. The engine is not vendored. A relying party with no `pep` section never loads the package. A `pep` section without the package installed is refused when the relying party is built, with the error `config`:
 
 ```text
-pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#7311fb53d119d3243705b7b8b03693e21881ab34
+pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e
 ```
 
 `local` is the default when `pep.mode` is omitted.
