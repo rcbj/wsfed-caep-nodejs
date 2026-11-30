@@ -20,7 +20,7 @@ import { WsFedError } from './errors.ts';
 import type { WsFedLogin } from './token.ts';
 
 /** The commit of iya-pep this library is built and tested with; package.json's peer dependency names it. */
-export const IYA_PEP_SPEC = 'github:rcbj/iya-pep-nodejs#2e9d7a4113a9895b9476bf3643fb33c7835f803e';
+export const IYA_PEP_SPEC = 'github:rcbj/iya-pep-nodejs#817bb22245d48e54718dde4bf91ff1cc85d92ac3';
 
 /** The refusal of a `pep` section when the package is not installed. */
 export const NOT_INSTALLED = `pep is configured, and the iya-pep package is not installed; install it to enable the embedded PEP: npm install ${IYA_PEP_SPEC}`;
