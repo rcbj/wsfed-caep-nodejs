@@ -7,12 +7,14 @@
 // imported only when a configuration has a `pep` section, so a relying party without one never
 // loads it. It is an OPTIONAL peer dependency pinned to a commit (IYA_PEP_SPEC), as the Rust
 // library's `pep` feature is optional and pinned: without it installed the library works, and a
-// `pep` section is refused at load. The decision is the package's own `Decision`, re-exported as a
-// type only, so nothing here loads the package before a `pep` section asks for it.
+// `pep` section is refused at load. Every decision is the package's own `Decision` instance. Its
+// type is restated below rather than imported in any exported declaration, because a consumer
+// without the optional package type-checks this library's .d.ts files too; the compile-time checks
+// at the end of this file hold the two types equal. `wsfed-caep-nodejs/pep` (pep-package.ts)
+// re-exports the package's class itself.
 
 import { createHash, createPrivateKey, type KeyObject } from 'node:crypto';
 import type * as IyaPep from 'iya-pep';
-import type { Decision } from 'iya-pep';
 import type { ResolvedConfig } from './config.ts';
 import { WsFedError } from './errors.ts';
 import type { WsFedLogin } from './token.ts';
@@ -53,11 +55,30 @@ export interface AccessRequest {
   context?: Record<string, unknown>;
 }
 
+/** A JSON value, as the iya-pep package types one. */
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+
+/** An obligation or advice on a Permit: the iya-pep package's `Obligation`. */
+export interface Obligation {
+  id: string;
+  /** The Obligations Profile type, or `custom`; for an XACML advice, its id. */
+  kind: string;
+  properties: { [key: string]: Json };
+}
+
 /**
- * The decision: the iya-pep package's `Decision`. `kind` is `Permit`, `Deny` or `Unavailable`, and
- * `httpStatus()` is 200 only for a Permit. `PepDecision` is the name this library used before.
+ * The decision: an instance of the iya-pep package's `Decision`, whose type this restates (the
+ * checks at the end of this file hold them equal). `kind` is `Permit`, `Deny` or `Unavailable`,
+ * and `httpStatus()` is 200 only for a Permit. `PepDecision` is the name this library used before.
  */
-export type { Decision };
+export interface Decision {
+  readonly kind: 'Permit' | 'Deny' | 'Unavailable';
+  readonly obligations: Obligation[];
+  readonly advice: Obligation[];
+  readonly why: string;
+  isPermit(): boolean;
+  httpStatus(): number;
+}
 export type PepDecision = Decision;
 
 /** The slice of `iya-pep`'s `Pep` this library calls. A test can pass the same shape. */
@@ -91,7 +112,7 @@ function standIn(kind: 'Deny' | 'Unavailable', why: string): Decision {
     advice: [],
     isPermit: () => false,
     httpStatus: () => 403,
-  }) as unknown as Decision;
+  });
 }
 
 async function decisionClass(): Promise<typeof IyaPep.Decision | undefined> {
@@ -113,7 +134,7 @@ export async function unavailable(why: string): Promise<Decision> {
 }
 
 /** A Permit, the package's `Decision.permit`. Needs the package; tests pin `httpStatus()` 200 with it. */
-export async function permit(obligations: IyaPep.Obligation[] = [], advice: IyaPep.Obligation[] = []): Promise<Decision> {
+export async function permit(obligations: Obligation[] = [], advice: Obligation[] = []): Promise<Decision> {
   return (await loadPep()).Decision.permit(obligations, advice);
 }
 
@@ -232,7 +253,7 @@ let loaded: Promise<PepModule> | undefined;
  * The `iya-pep` package, loaded once. Throws a config error naming how to install it when it is
  * not installed, and a config error when it cannot be loaded.
  */
-export function loadPep(): Promise<PepModule> {
+function loadPep(): Promise<PepModule> {
   // A non-literal specifier, so the import is the runtime's and nothing resolves it at load. The
   // import runs only for a pep section (or a decision made without a PEP, which falls back).
   const specifier = 'iya-pep';
@@ -307,7 +328,7 @@ export async function buildPep(config: ResolvedConfig, issuer: string): Promise<
 }
 
 /** The package's Access for a request: every AuthZEN member, the properties and context copied. */
-export function accessOf(engine: PepModule, request: AccessRequest): IyaPep.Access {
+function accessOf(engine: PepModule, request: AccessRequest): IyaPep.Access {
   const access = engine.access(request.action, request.resourceType, request.resourceId);
   if (request.actionProperties) access.actionProperties = { ...request.actionProperties } as IyaPep.Access['actionProperties'];
   if (request.resourceProperties) access.resourceProperties = { ...request.resourceProperties } as IyaPep.Access['resourceProperties'];
@@ -354,3 +375,10 @@ export function statusMap(pep: PolicyPep | undefined): Record<string, unknown> |
     return { error: 'status could not be read' };
   }
 }
+
+// The restated types are the package's: each is assignable to the other, or the build fails.
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+const decisionIsThePackages: Same<Decision, IyaPep.Decision> = true;
+const obligationIsThePackages: Same<Obligation, IyaPep.Obligation> = true;
+void decisionIsThePackages;
+void obligationIsThePackages;

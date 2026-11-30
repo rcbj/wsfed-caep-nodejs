@@ -130,7 +130,7 @@ res.writeHead(decision.httpStatus());
 
 The access takes the AuthZEN members in camelCase: `action`, `resourceType`, `resourceId`, and optionally `actionProperties`, `resourceProperties` and `context`. All of them reach the PEP; the package sets `context.application` and `context.supported_obligations` itself.
 
-The decision is the `iya-pep` package's `Decision`, which this library re-exports as a type (`Decision`, and `PepDecision`, the name it had before): `kind` is `Permit`, `Deny` or `Unavailable`; `why`, `obligations` and `advice` are properties; `isPermit()` is true and `httpStatus()` is 200 only for a Permit. It is the same `Decision` every Node library and every Rust library answers.
+The decision is an instance of the `iya-pep` package's `Decision`: `kind` is `Permit`, `Deny` or `Unavailable`; `why`, `obligations` and `advice` are properties; `isPermit()` is true and `httpStatus()` is 200 only for a Permit. It is the same `Decision` every Node library and every Rust library answers. `wsfed-caep-nodejs/pep` re-exports the package's class itself (with `user` and `access`), for an application that installed the package. The main entry exports its type as `Decision` (and `PepDecision`, the name it had before), restated so that an application without the package still type-checks; the build fails if the two ever differ.
 
 `decideSession` denies when the identity provider's session has ended, and when the receiver is not tracking that session. A missing `sessionNotOnOrAfter` is not that denial. With no `pep` section the decision is Unavailable, `no pep section is configured`, and `httpStatus()` is 403.
 

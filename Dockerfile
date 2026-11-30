@@ -22,7 +22,8 @@ RUN npm ci --workspaces --include-workspace-root --ignore-scripts
 RUN apk add --no-cache openssl
 COPY packages/wsfed-caep-nodejs packages/wsfed-caep-nodejs
 COPY scripts scripts
-COPY demo/wsfed.json demo/access.ts demo/
+# demo/server.ts is read, not run: a test checks its catch-all shows no error message.
+COPY demo/wsfed.json demo/access.ts demo/server.ts demo/
 RUN node scripts/ensure-iya-pep.mjs && npm test
 
 FROM node:26.12.1-alpine AS build

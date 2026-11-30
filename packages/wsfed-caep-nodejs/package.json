@@ -18,6 +18,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./pep": {
+      "types": "./dist/pep-package.d.ts",
+      "default": "./dist/pep-package.js"
     }
   },
   "bin": {

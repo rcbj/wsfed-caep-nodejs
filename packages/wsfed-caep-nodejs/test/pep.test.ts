@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import {
   AUTHENTICATION_METHOD_CLAIM, MemorySessionIndex, NAME_CLAIM, POLICIES_CHANGED_EVENT, RelyingParty,
-  NOT_INSTALLED, SignalsReceiver, buildPep, deny, jwkThumbprint, loadPep, pemThumbprint, pepSection, pepSubjectOf, permit,
+  NOT_INSTALLED, SignalsReceiver, buildPep, deny, jwkThumbprint, pemThumbprint, pepSection, pepSubjectOf, permit,
   propertyName, resolveConfig, ssfTlsClient, unavailable, usernameOf, wantsEvents, type Decision, type PolicyPep, type WsFedLogin,
 } from '../src/index.ts';
 import { spawnSync } from 'node:child_process';
@@ -219,6 +219,21 @@ describe('the PEP subject and decisions', () => {
     assert.match(NOT_INSTALLED, /npm install github:rcbj\/iya-pep-nodejs#[0-9a-f]{40}$/);
   });
 
+  it('re-exports the package\'s own Decision at wsfed-caep-nodejs/pep, and the main entry\'s types name no iya-pep', async () => {
+    const sub = await import('../src/pep-package.ts');
+    assert.equal(sub.Decision, PackageDecision);
+    assert.equal(typeof sub.user, 'function');
+    assert.equal(typeof sub.access, 'function');
+    const manifest = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8')) as { exports: Record<string, { default: string }> };
+    assert.equal(manifest.exports['./pep']?.default, './dist/pep-package.js');
+    // A consumer without the optional package type-checks the main entry's declarations, so no
+    // source file the main entry reaches may name iya-pep in an exported declaration. The build's
+    // declaration output is checked where it exists (npm run build), and the sources always.
+    const index = readFileSync(join(here, '..', 'src', 'index.ts'), 'utf8');
+    assert.equal(/from 'iya-pep'/.test(index), false);
+    assert.equal(/pep-package/.test(index), false);
+  });
+
   it('pins the same iya-pep commit in the peer dependency, the dev dependency, the lockfile and NOT_INSTALLED', () => {
     const manifest = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8')) as Record<string, Record<string, unknown>>;
     const spec = manifest.peerDependencies!['iya-pep'] as string;
@@ -234,7 +249,7 @@ describe('the PEP subject and decisions', () => {
   });
 
   it('builds the installed iya-pep, and refuses a key that is the relying party\'s', async () => {
-    const mod = await loadPep();
+    const mod = await import('iya-pep');
     assert.equal(typeof mod.create, 'function');
     assert.equal(typeof mod.fromJson, 'function');
     const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });

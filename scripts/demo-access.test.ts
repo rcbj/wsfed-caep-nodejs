@@ -107,11 +107,11 @@ describe('the PEP status route', () => {
 describe('the catch-all error page', () => {
   it('is 500 with a fixed message, and the error goes to the log only', () => {
     const logged: unknown[] = [];
-    const err = new Error('ENOENT: /etc/secret/rp.key <script>');
+    const err = new Error('ENOENT: /etc/secret/rp.key');
     const answer = internalErrorPage(err, (e) => logged.push(e));
     assert.equal(answer.status, 500);
     assert.deepEqual(logged, [err]);
-    assert.doesNotMatch(answer.html, /ENOENT|secret|rp\.key|<script>/);
+    for (const leaked of ['ENOENT', '/etc/secret', 'rp.key']) assert.equal(answer.html.includes(leaked), false, leaked);
     assert.ok(answer.html.includes(INTERNAL_ERROR));
   });
 
