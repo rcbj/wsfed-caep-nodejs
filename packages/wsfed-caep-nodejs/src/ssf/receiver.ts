@@ -22,10 +22,11 @@
 
 import { WsFedError } from '../errors.ts';
 import { send, type BackChannelOptions } from '../http.ts';
+import { pemThumbprint, POLICIES_CHANGED_EVENT, wantsEvents, type EventStreamState, type PolicyPep } from '../pep.ts';
 import type { WsFedLogin } from '../token.ts';
 import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
-import { MemorySessionIndex, trackedFrom, type SessionIndex } from './session-index.ts';
+import { MemorySessionIndex, trackedFrom, type SessionIndex, type TrackedSession } from './session-index.ts';
 
 /**
  * `s` without its trailing slashes. A loop, not `replace(/\/+$/, '')`: that regex is retried at every
@@ -82,6 +83,23 @@ export interface SignalsReceiverOptions {
   maxEvents?: number;
   /** Where the receiver logs. Default console. */
   log?: Pick<Console, 'info' | 'warn' | 'error'>;
+  /**
+   * Add Subject at sign-in and Remove Subject at the person's last sign-out. Default true.
+   * The demo reads `ssf.addSubjects`. The application's own opaque subject, added when the PEP
+   * wants policy events, is never removed.
+   */
+  addSubjects?: boolean;
+  /** The relying party's embedded PEP. Undefined when there is none. */
+  pep?: PolicyPep;
+}
+
+/** What Add Subject and Remove Subject have done since the receiver was made. */
+export interface SubjectsHealth {
+  added: number;
+  removed: number;
+  refused: number;
+  failed: number;
+  lastError: string;
 }
 
 interface Configuration {
@@ -102,8 +120,13 @@ interface StreamConfig {
 }
 
 export class SignalsReceiver {
-  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description'>> & SignalsReceiverOptions;
+  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects'>> & SignalsReceiverOptions;
   readonly #index: SessionIndex;
+  readonly #addSubjects: boolean;
+  /** The PEP whose policy events this stream carries. Undefined unless it wants them. */
+  readonly #pep: PolicyPep | undefined;
+  /** `requested` or `excluded`, once start knows. A later `down` does not replace it. */
+  #pepStream: EventStreamState | undefined;
   #config: Configuration | undefined;
   #stream: StreamConfig | undefined;
   #keys: Jwk[] = [];
@@ -113,21 +136,67 @@ export class SignalsReceiver {
   #ack: string[] = [];
   #errs: Record<string, { err: string; description: string }> = {};
   readonly #handlers = new Map<string, Array<(e: SignalEvent) => void | Promise<void>>>();
+  readonly #subjects: SubjectsHealth = { added: 0, removed: 0, refused: 0, failed: 0, lastError: '' };
 
   constructor(options: SignalsReceiverOptions) {
     if (!options || typeof options.onEndSessions !== 'function') throw new WsFedError('config', 'onEndSessions is required');
     if (!/^https?:\/\//.test(options.transmitter ?? '')) throw new WsFedError('config', 'transmitter must be an http(s) URL');
+    if (options.addSubjects !== undefined && typeof options.addSubjects !== 'boolean') {
+      throw new WsFedError('config', 'addSubjects must be true or false');
+    }
+    const requested = [...(options.eventsRequested ?? DEFAULT_EVENTS_REQUESTED)];
+    let kept: PolicyPep | undefined;
+    if (options.pep) {
+      const client = options.tls?.key ? pemThumbprint(options.tls.key) : undefined;
+      const pepKey = options.pep.keyThumbprint();
+      if (client && pepKey && client === pepKey) {
+        throw new WsFedError('config', 'the receiver\'s TLS client key is pep.assertionKey; the PEP needs a key of its own');
+      }
+      if (wantsEvents(options.pep)) {
+        kept = options.pep;
+        if (!requested.includes(POLICIES_CHANGED_EVENT)) requested.push(POLICIES_CHANGED_EVENT);
+        const list = this.#handlers.get(POLICIES_CHANGED_EVENT) ?? [];
+        list.push((event) => {
+          try {
+            kept!.onPolicyEvent(event.payload);
+          } catch (err) {
+            const line = `ssf: the PEP refused a policy event: ${(err as Error).message}`;
+            if (options.log) options.log.warn(line);
+            else console.warn(line);
+          }
+        });
+        this.#handlers.set(POLICIES_CHANGED_EVENT, list);
+      }
+    }
     this.#o = {
-      eventsRequested: DEFAULT_EVENTS_REQUESTED,
+      eventsRequested: requested,
       endOn: DEFAULT_ENDING_EVENTS,
       sessionIndex: options.sessionIndex ?? new MemorySessionIndex(),
       pollIntervalMs: 5000,
       maxEvents: 50,
       log: console,
       ...options,
+      eventsRequested: requested,
       transmitter: trimTrailingSlashes(options.transmitter),
     } as never;
     this.#index = this.#o.sessionIndex;
+    this.#addSubjects = options.addSubjects !== false;
+    this.#pep = kept;
+  }
+
+  /** The event types this receiver asks its stream for. */
+  eventsRequested(): readonly string[] {
+    return this.#o.eventsRequested;
+  }
+
+  /** Tracked, not untracked, not past its expiry, and not ended by an event. */
+  async isTracked(localId: string): Promise<boolean> {
+    return !!(await this.#index.has(localId));
+  }
+
+  /** What Add Subject and Remove Subject have done. */
+  subjectsHealth(): SubjectsHealth {
+    return { ...this.#subjects };
   }
 
   /** The stream the receiver is polling, once started. */
@@ -135,17 +204,23 @@ export class SignalsReceiver {
     return this.#stream;
   }
 
-  /** Remembers a local session's person and identity provider session, after a sign-in. */
+  /**
+   * Remembers a local session's person and identity provider session, after a sign-in, and when
+   * `addSubjects` is on and the receiver is running asks the transmitter to send events about that
+   * person. The call never fails the sign-in.
+   */
   async track(localId: string, login: WsFedLogin, expiresAt?: Date): Promise<void> {
-    await this.#index.add(trackedFrom(localId, login, {
+    const session = trackedFrom(localId, login, {
       ...(this.#o.subjectAttribute ? { subjectAttribute: this.#o.subjectAttribute } : {}),
       ...(expiresAt ? { expiresAt } : {}),
-    }));
+    });
+    await this.#index.add(session);
+    await this.#subjectCall(true, session);
   }
 
-  /** Forgets a local session, after a sign-out. */
+  /** Forgets a local session, after a sign-out, and removes the subject when it was the last one. */
   async untrack(localId: string): Promise<void> {
-    await this.#index.remove(localId);
+    await this.#forget(localId);
   }
 
   /** Adds a handler for one event type (`EVENT.*`), or `*` for every event. */
@@ -201,7 +276,7 @@ export class SignalsReceiver {
     if (listed.status === 200) {
       const all = Array.isArray(listed.json) ? listed.json as StreamConfig[] : listed.json ? [listed.json as StreamConfig] : [];
       const mine = all.find((s) => s?.delivery?.method === POLL_METHOD && s.stream_id);
-      if (mine) return mine;
+      if (mine) return await this.#withRequestedEvents(mine, endpoint);
     } else if (listed.status !== 404) {
       throw new WsFedError('ssf', `listing the streams at ${endpoint} answered ${listed.status}: ${JSON.stringify(listed.json).slice(0, 300)}`);
     }
@@ -217,6 +292,31 @@ export class SignalsReceiver {
     return s;
   }
 
+  /**
+   * A stream found rather than created can predate an event type this receiver asks for now.
+   * PATCH merges the missing types in. A transmitter that refuses leaves the stream as it was;
+   * the receiver still starts. Neither list present is treated as already requested.
+   */
+  async #withRequestedEvents(found: StreamConfig, endpoint: string): Promise<StreamConfig> {
+    const requested = eventNames(found.events_requested) ?? eventNames(found.events_delivered);
+    if (!requested) return found;
+    const missing = this.#o.eventsRequested.filter((event) => !requested.includes(event));
+    if (!missing.length) return found;
+    const merged = [...requested, ...missing];
+    try {
+      const updated = await this.#call('PATCH', endpoint, { stream_id: found.stream_id, events_requested: merged });
+      const next = updated.json as StreamConfig;
+      if (updated.status === 200 && next?.stream_id === found.stream_id) {
+        if (!next.delivery && found.delivery) next.delivery = found.delivery;
+        return next;
+      }
+      this.#o.log.error(`ssf: adding ${missing.join(', ')} to stream ${found.stream_id} answered ${updated.status}: ${JSON.stringify(updated.json).slice(0, 300)}`);
+    } catch (err) {
+      this.#o.log.error(`ssf: adding ${missing.join(', ')} to stream ${found.stream_id} failed: ${(err as Error).message}`);
+    }
+    return found;
+  }
+
   /** Finds the transmitter and the stream, then polls until stop(). */
   async start(): Promise<void> {
     if (this.#running) return;
@@ -224,14 +324,26 @@ export class SignalsReceiver {
     await this.#jwks(true);
     this.#stream = await this.#ensureStream();
     if (!this.#stream.delivery?.endpoint_url) throw new WsFedError('ssf', 'the stream has no poll endpoint_url');
+    if (this.#pep) {
+      const state = this.#streamState(this.#stream);
+      this.#pep.setEventStream(state);
+      this.#pepStream = state;
+    }
     this.#running = true;
     this.#o.log.info(`ssf: polling stream ${this.#stream.stream_id} at ${this.#stream.delivery.endpoint_url}, delivering ${(this.#stream.events_delivered ?? []).length} event type(s)`);
+    // pep-policies-changed is about the application. Once people are added, a stream that names
+    // subjects would drop it unless the application is named too, and that subject is never removed.
+    if (this.#addSubjects && this.#pep) {
+      const application = this.#pep.config()?.application;
+      if (application) await this.#sendSubject(true, { format: 'opaque', id: application });
+    }
     void this.#loop();
   }
 
-  /** Stops polling. Acknowledgements not yet sent are sent by the next start's first poll. */
+  /** Stops polling. A stopped receiver hears nothing: the PEP is told the stream is down. */
   stop(): void {
     this.#running = false;
+    this.#reportPepStream('down');
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
   }
@@ -264,6 +376,17 @@ export class SignalsReceiver {
   }
 
   async #pollNow(): Promise<boolean> {
+    try {
+      const more = await this.#pollBody();
+      this.#reportPepStream(this.#pepStream);
+      return more;
+    } catch (err) {
+      this.#reportPepStream('down');
+      throw err;
+    }
+  }
+
+  async #pollBody(): Promise<boolean> {
     const url = this.#stream!.delivery!.endpoint_url!;
     const ack = this.#ack.splice(0);
     const setErrs = this.#errs;
@@ -332,7 +455,7 @@ export class SignalsReceiver {
           this.#o.log.error(`ssf: onEndSessions threw for ${type} (SET ${jti} is still acknowledged): ${(err as Error).message}`);
           event.ended = false;
         }
-        if (event.ended) for (const id of sessions) await this.#index.remove(id);
+        if (event.ended) for (const id of sessions) await this.#forget(id);
       }
       // A handler's failure is the APPLICATION's, not the SET's: it is logged, the other handlers still
       // run, and the SET is still acknowledged. Reporting it in setErrs would tell the transmitter a valid
@@ -362,6 +485,66 @@ export class SignalsReceiver {
     return [];
   }
 
+  async #forget(localId: string): Promise<void> {
+    const session = await this.#index.take(localId);
+    if (!session) return;
+    const others = session.person ? await this.#index.byPerson(session.person)
+      : session.email ? await this.#index.byEmail(session.email) : [];
+    if (!others.length) await this.#subjectCall(false, session);
+  }
+
+  /** Add Subject or Remove Subject for a tracked person. Never retried, never an error to the caller. */
+  async #subjectCall(add: boolean, session: TrackedSession): Promise<void> {
+    if (!this.#addSubjects || !this.#running) return;
+    const issuer = this.#config?.issuer ?? '';
+    const subject = subjectForSession(session, issuer);
+    if (!subject) return;
+    await this.#sendSubject(add, subject);
+  }
+
+  /** Add Subject or Remove Subject for `subject` on this stream, once. Counted, never thrown. */
+  async #sendSubject(add: boolean, subject: Record<string, string>): Promise<void> {
+    const name = add ? 'add_subject_endpoint' : 'remove_subject_endpoint';
+    const endpoint = typeof this.#config?.[name] === 'string' ? this.#config[name] : '';
+    const streamId = this.#stream?.stream_id ?? '';
+    if (!endpoint || !streamId) return;
+    const body: Record<string, unknown> = { stream_id: streamId, subject };
+    if (add) body.verified = true;
+    const what = add ? 'adding' : 'removing';
+    try {
+      const outcome = await this.#call('POST', endpoint, body);
+      if (outcome.status >= 200 && outcome.status < 300) {
+        if (add) this.#subjects.added += 1;
+        else this.#subjects.removed += 1;
+        return;
+      }
+      const line = `ssf: ${what} a subject (${subject.format}) on stream ${streamId} answered ${outcome.status}: ${JSON.stringify(outcome.json).slice(0, 300)}`;
+      if (outcome.status >= 400 && outcome.status < 500) this.#subjects.refused += 1;
+      else this.#subjects.failed += 1;
+      this.#subjects.lastError = line;
+      if (outcome.status === 403) this.#o.log.warn(line);
+      else this.#o.log.error(line);
+    } catch (err) {
+      const line = `ssf: ${what} a subject (${subject.format}) on stream ${streamId} failed: ${(err as Error).message}`;
+      this.#subjects.failed += 1;
+      this.#subjects.lastError = line;
+      this.#o.log.error(line);
+    }
+  }
+
+  #reportPepStream(state: EventStreamState | undefined): void {
+    if (this.#pep && state) this.#pep.setEventStream(state);
+  }
+
+  /** `events_delivered` if it is a list, else `events_requested`, else requested (neither list is present). */
+  #streamState(stream: StreamConfig): EventStreamState {
+    const delivered = eventNames(stream.events_delivered);
+    if (delivered) return delivered.includes(POLICIES_CHANGED_EVENT) ? 'requested' : 'excluded';
+    const requested = eventNames(stream.events_requested);
+    if (requested) return requested.includes(POLICIES_CHANGED_EVENT) ? 'requested' : 'excluded';
+    return 'requested';
+  }
+
   /** Asks the transmitter to send a verification event (SSF 1.0 section 8.1.4.2), to prove the stream end to end. */
   async verify(state?: string): Promise<void> {
     const endpoint = this.#config?.verification_endpoint;
@@ -369,4 +552,16 @@ export class SignalsReceiver {
     const r = await this.#call('POST', endpoint, { stream_id: this.#stream!.stream_id, ...(state ? { state } : {}) });
     if (r.status !== 200 && r.status !== 204) throw new WsFedError('ssf', `verification answered ${r.status}`);
   }
+}
+
+function eventNames(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((item) => item !== undefined && item !== null).map(String);
+}
+
+/** The subject identifier events about this session's person carry: `iss_sub`, else `email`. */
+function subjectForSession(session: TrackedSession, issuer: string): Record<string, string> | undefined {
+  if (session.person && issuer) return { format: 'iss_sub', iss: issuer, sub: session.person };
+  if (session.email) return { format: 'email', email: session.email };
+  return undefined;
 }

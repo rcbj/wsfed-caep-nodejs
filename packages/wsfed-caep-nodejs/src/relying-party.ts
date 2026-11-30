@@ -29,7 +29,9 @@ import { readConfigFile, resolveConfig, type ResolvedConfig, type WsFedConfig } 
 import { WsFedError } from './errors.ts';
 import { send, type BackChannelOptions } from './http.ts';
 import { readIdpMetadata, writeRpMetadata, type IdpMetadata } from './metadata.ts';
+import { ask, buildPep, deny, unavailable, type AccessRequest, type PepDecision, type PolicyPep } from './pep.ts';
 import { MemoryReplayCache, type ReplayCache } from './replay.ts';
+import type { SignalsReceiver } from './ssf/receiver.ts';
 import { validateToken, type WsFedLogin } from './token.ts';
 import { NS, SAML2_TOKEN_TYPE } from './xml.ts';
 
@@ -86,6 +88,7 @@ const PROTOCOL_PARAMS = new Set(['wa', 'wtrealm', 'wreply', 'wctx', 'wct', 'wreq
 export class RelyingParty {
   readonly config: ResolvedConfig;
   #idp: IdpMetadata | undefined;
+  #pep: PolicyPep | undefined;
   readonly #replayCache: ReplayCache;
 
   constructor(config: ResolvedConfig, idp: IdpMetadata | undefined, options: RelyingPartyOptions = {}) {
@@ -98,6 +101,7 @@ export class RelyingParty {
   static async create(config: WsFedConfig, options: RelyingPartyOptions & { baseDir?: string } = {}): Promise<RelyingParty> {
     const rp = new RelyingParty(resolveConfig(config, options.baseDir), undefined, options);
     await rp.refreshMetadata();
+    await rp.#startPep();
     return rp;
   }
 
@@ -105,7 +109,52 @@ export class RelyingParty {
   static async fromFile(path: string, overrides: Partial<WsFedConfig> = {}, options: RelyingPartyOptions = {}): Promise<RelyingParty> {
     const rp = new RelyingParty(readConfigFile(path, overrides), undefined, options);
     await rp.refreshMetadata();
+    await rp.#startPep();
     return rp;
+  }
+
+  /** The embedded PEP, when the configuration has a `pep` section. The constructor does not start one. */
+  pep(): PolicyPep | undefined {
+    return this.#pep;
+  }
+
+  /**
+   * Decides one access for a validated sign-in. With no `pep` section the answer is Unavailable:
+   * nothing here permits by default. Never throws.
+   */
+  decide(login: WsFedLogin, access: AccessRequest): Promise<PepDecision> {
+    return ask(this.#pep, login, access);
+  }
+
+  /**
+   * {@link decide} for the sign-in kept under `localId` and tracked with `receiver`. A session the
+   * receiver no longer tracks, or one whose SessionNotOnOrAfter is now or past, is denied without
+   * asking. A missing SessionNotOnOrAfter is not denied for that reason. Never throws.
+   */
+  async decideSession(receiver: SignalsReceiver | undefined, localId: string, login: WsFedLogin, access: AccessRequest): Promise<PepDecision> {
+    try {
+      if (login.sessionNotOnOrAfter && login.sessionNotOnOrAfter.getTime() <= Date.now()) {
+        return deny('the identity provider\'s session has ended');
+      }
+      if (!receiver || !(await receiver.isTracked(localId))) return deny('no signed-in session');
+      return await this.decide(login, access);
+    } catch (err) {
+      return unavailable(err instanceof Error && err.message ? err.message : 'the decision failed');
+    }
+  }
+
+  /** Builds and starts the PEP after metadata, so the issuer is known. No section is a no-op. */
+  async #startPep(): Promise<void> {
+    const issuer = this.#idp?.entityId ?? '';
+    const pep = await buildPep(this.config, issuer);
+    if (!pep) return;
+    this.#pep = pep;
+    try {
+      await pep.start();
+    } catch (err) {
+      if (err instanceof WsFedError) throw err;
+      throw new WsFedError('config', err instanceof Error ? err.message : 'the PEP could not be started', { cause: err });
+    }
   }
 
   /** The identity provider, as its metadata describes it. */

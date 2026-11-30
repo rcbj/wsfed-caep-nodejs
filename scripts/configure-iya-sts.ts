@@ -5,8 +5,8 @@
  * Sets up the demo against a running iya-sts as a WS-Federation relying party:
  *
  *   1. the relying party's key pair, if the files the configuration names do not exist yet (the same as
- *      `npm run generate-keys`). WS-Federation signs nothing; the key is the Shared Signals receiver's TLS
- *      client certificate, and what an identity provider that encrypts would encrypt to;
+ *      `npm run generate-keys`). WS-Federation signs nothing. The key decrypts an assertion an identity
+ *      provider encrypts, and it is the receiver's TLS identity only when `ssf.clientKey` is unset;
  *   2. the iya-sts TLS listener CA trust chain, on every run, written whole to the file the
  *      configuration's `idpCa` names: the chain iya-sts publishes at `GET /tls/server-certificate`
  *      (leaf, TLS Issuing CA, Intermediate, Root), or the chain the TLS handshake presents when that
@@ -25,13 +25,17 @@
  *      and with the setting off, iya-sts would END one person's session when the next signs in there
  *      (and send CAEP session-revoked for it, which ends that person's account here);
  *   3b. with an `ssf` block and `signals` not false, the Shared Signals receiver's access, by MUTUAL TLS
- *      with the relying party's own certificate (no token, no secret): the application declares
- *      `ssf.manage` and is made a member of the SSF_MANAGE role, the certificate is installed as a
- *      client trust anchor (`/admin-api/tls/trust/add`) and stored on the application entry
- *      (`/admin-api/applications/add-certificate`, iya-sts #1227), which is what makes the handshake's
- *      certificate this application at `/ssf/*`. `"signals": false` skips this: CAEP and RISC are off,
- *      SSF roles are not registered, and transmitter metadata is not required. Sign-in registration is
- *      unchanged. The default is on.
+ *      with a TLS client certificate the realm issues the application (`issue-tls-client-certificate`,
+ *      `keyAlg` `ec-p256`). The application declares `ssf.manage` and is made a member of SSF_MANAGE.
+ *      The key is written to `ssf.clientKey` (0600, decrypted with openssl, never printed) and the leaf
+ *      and chain to `ssf.clientCertificate`. A certificate the application still holds is kept. Earlier
+ *      versions pinned the relying party's self-signed certificate (`tls/trust/add` and
+ *      `applications/add-certificate`); those are removed by that certificate's SHA-256. A missing
+ *      anchor, or a 403, does not stop the run. `"signals": false` skips this. The default is on.
+ *   3c. `--pep [central|local]` (local when the mode is left out) sets up the embedded PEP: its service
+ *      account, a P-256 key in `generated/pep-key.pem` (0600, never printed), the catalogue row
+ *      `subject.acr` = `urn:example:acr`, the application's own policy, and a `pep` section. The realm
+ *      root is never touched. `--dry-run` prints that plan and makes no key.
  *   4. iya-sts's federation METADATA for this relying party (`/wsfed/metadata/<realm>`), checked with the
  *      library's own reader and written where the configuration's `idpMetadata` points, so the library
  *      learns the identity provider (entityID, passive requestor endpoint, signing certificate) from it;
@@ -48,9 +52,12 @@
  * a compose stack keeps it.
  */
 
-import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { X509Certificate, createHash, randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, existsSync, fchmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { umask } from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { main as cli } from '../packages/wsfed-caep-nodejs/src/cli.ts';
 import { resolveConfig, type WsFedConfig } from '../packages/wsfed-caep-nodejs/src/config.ts';
@@ -62,9 +69,60 @@ import { saveTrustChain, trustNote } from './trust-chain.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+/** The embedded PEP (`--pep`). The key's path is relative to the configuration's directory. */
+export const PEP_MODES = ['central', 'local'] as const;
+export const SSF_CLIENT_KEY = 'generated/ssf-client.key';
+export const SSF_CLIENT_CERT = 'generated/ssf-client.crt';
+export const SSF_CLIENT_LABEL = 'wsfed demo SSF receiver';
+export const PEP_NAME = 'pep-wsfed-demo';
+export const PEP_KEY = 'generated/pep-key.pem';
+export const PEP_KEY_IN_SECTION = 'file:generated/pep-key.pem';
+export const PEP_GROUP = 'remote-peps';
+export const PEP_EVENT = 'urn:iya:sts:secevent:event-type:pep-policies-changed';
+export const ACR_ATTRIBUTE = 'urn:example:acr';
+export const TEST_ATTRIBUTE = 'attr1';
+export const TEST_ATTRIBUTE_VALUE = 'abc123';
+export const TEST_ATTRIBUTE_ID = 'urn:sts:xacml:attribute:attr1';
+export const ATTRIBUTE_PROTECTED = 'attribute-protected';
+/** PolicyIds this script writes. Another PolicyId on the application is left alone. */
+export const OWN_POLICY_IDS = ['urn:example:wsfeddemo-orders'] as const;
+
+/**
+ * ALFA for the demo application's own policy. Read on an order is `readEffect` (a permit also needs
+ * an acr). Read on attribute-protected needs attr1=abc123. Everything else is denied.
+ */
+export function ordersPolicy(namespace = 'wsfeddemo', readEffect = 'permit'): string {
+  const condition = readEffect === 'permit' ? '            condition integerGreaterThan(stringBagSize(acr), 0)\n' : '';
+  return `namespace ${namespace} {\n`
+    + '    attribute act { category = actionCat id = "urn:oasis:names:tc:xacml:1.0:action:action-id" type = string }\n'
+    + '    attribute rtype { category = resourceCat id = "urn:sts:xacml:authzen:resource-type" type = string }\n'
+    + `    attribute acr { category = subjectCat id = "${ACR_ATTRIBUTE}" type = string }\n`
+    + `    attribute ${TEST_ATTRIBUTE} { category = subjectCat id = "${TEST_ATTRIBUTE_ID}" type = string }\n`
+    + `    policy ${namespace}Orders {\n`
+    + `        id = "urn:example:${namespace}-orders"\n`
+    + '        apply firstApplicable\n'
+    + '        rule readOrder {\n'
+    + `            ${readEffect}\n`
+    + '            target clause act == "read" and rtype == "order"\n'
+    + condition
+    + '        }\n'
+    + '        rule readAttributeProtected {\n'
+    + '            permit\n'
+    + '            target clause act == "read"\n'
+    + `            target clause rtype == "${ATTRIBUTE_PROTECTED}"\n`
+    + `            target clause ${TEST_ATTRIBUTE} == "${TEST_ATTRIBUTE_VALUE}"\n`
+    + '        }\n'
+    + '        rule otherwise {\n'
+    + '            deny\n'
+    + '        }\n'
+    + '    }\n'
+    + '}\n';
+}
+
 export function usage(): string {
   return `Usage: node scripts/configure-iya-sts.ts [--config path] [--idp url] [--public-url url]
-                                        [--test-user name | --no-test-user] [--dry-run]
+                                        [--test-user name | --no-test-user]
+                                        [--pep [central|local]] [--pep-name name] [--dry-run]
 
   --config        The demo's WS-Federation configuration (default: demo/wsfed.json)
   --idp           iya-sts's base URL; the realm's, e.g. https://host/realm/acme, for a trust realm
@@ -78,6 +136,15 @@ export function usage(): string {
                   demo/generated/<user>.password (mode 0600); only that path is printed. With that
                   variable set, an existing user's password is replaced.
   --no-test-user  Do not create a test user.
+  --pep [MODE]    Also set up the demo's embedded PEP in this mode, local (the default: it caches
+                  the application's policies and decides in process) or central: its service
+                  account, its key (generated/pep-key.pem beside the configuration, 0600, made
+                  with openssl), its binding to the demo's application, the catalogue row and
+                  the application's own policy (enforced), and a pep section written into the
+                  configuration. Run it again with the other mode to switch; the account and
+                  the key are kept, and the script's own policy is written again while its
+                  PolicyId is one of OWN_POLICY_IDS (any other policy is left alone).
+  --pep-name      The PEP's service account (default: pep-wsfed-demo).
   --dry-run       Print what would be done, and send nothing.
 
 The management API secret is ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET.`;
@@ -90,6 +157,9 @@ export interface Args {
   /** Set when --public-url or PUBLIC_URL was given. The default does not count. */
   publicUrlGiven: boolean;
   testUser: string;
+  /** `central` or `local` when `--pep` was given. Empty when it was not. */
+  pep: '' | 'central' | 'local';
+  pepName: string;
   dryRun: boolean;
   help: boolean;
 }
@@ -101,6 +171,8 @@ export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = proc
     publicUrl: (env.PUBLIC_URL || 'http://localhost:3000').replace(/\/+$/, ''),
     publicUrlGiven: Boolean(env.PUBLIC_URL),
     testUser: 'wsfed-demo-user',
+    pep: '',
+    pepName: PEP_NAME,
     dryRun: false,
     help: false,
   };
@@ -119,7 +191,14 @@ export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = proc
       out.publicUrlGiven = true;
     } else if (arg === '--test-user') out.testUser = value().trim();
     else if (arg === '--no-test-user') out.testUser = '';
-    else if (arg === '--dry-run') out.dryRun = true;
+    else if (arg === '--pep') {
+      const next = argv[i + 1];
+      out.pep = next !== undefined && !next.startsWith('--') ? value() : 'local';
+      if (out.pep !== 'central' && out.pep !== 'local') throw new Error(`--pep must be central or local, not ${out.pep}\n${usage()}`);
+    } else if (arg === '--pep-name') {
+      out.pepName = value().trim();
+      if (!out.pepName) throw new Error(`--pep-name is empty\n${usage()}`);
+    } else if (arg === '--dry-run') out.dryRun = true;
     else throw new Error(`Unknown argument ${arg}\n${usage()}`);
   }
   const u = new URL(out.idp);
@@ -139,6 +218,12 @@ export interface DemoFiles {
   rpMetadata: string;
   /** The Shared Signals transmitter, when the configuration has an `ssf` block. Not used when `signals` is false. */
   ssfTransmitter: string | undefined;
+  /**
+   * Where the realm-issued Shared Signals client identity is written. Null when the configuration
+   * already names an inline PEM or an `env:` value: those are the operator's and are left alone.
+   */
+  ssfClientKey: string | null;
+  ssfClientCert: string | null;
   /**
    * Present only when CAEP and RISC are off. Omitted when on. Registration tests `signals !== false`
    * and then skips SSF roles even if `ssfTransmitter` is set.
@@ -162,7 +247,7 @@ export function filesOf(configPath: string): DemoFiles {
     idpMetadata?: string;
     idpCa?: string;
     signals?: unknown;
-    ssf?: { transmitter?: string };
+    ssf?: { transmitter?: string; clientKey?: string; clientCertificate?: string };
   };
   const base = dirname(configPath);
   const at = (p: string | undefined, what: string) => {
@@ -183,8 +268,19 @@ export function filesOf(configPath: string): DemoFiles {
     idpCa: raw.idpCa ? at(raw.idpCa, 'idpCa') : undefined,
     rpMetadata: resolve(dirname(key), 'rp-metadata.xml'),
     ssfTransmitter: raw.ssf?.transmitter,
+    ssfClientKey: clientFile(base, raw.ssf?.clientKey, SSF_CLIENT_KEY),
+    ssfClientCert: clientFile(base, raw.ssf?.clientCertificate, SSF_CLIENT_CERT),
     ...(signalsOff(raw.signals) ? { signals: false as const } : {}),
   };
+}
+
+/** A path this script may write, or null when the value is a PEM or `env:` (the operator's own). */
+function clientFile(base: string, value: string | undefined, fallback: string): string | null {
+  const raw = (value ?? '').trim() || fallback;
+  if (raw.includes('-----BEGIN') || raw.startsWith('env:') || /^https?:/.test(raw)) return null;
+  const text = raw.startsWith('file:') ? raw.slice('file:'.length) : raw;
+  if (!text || text.includes('-----BEGIN') || text.startsWith('env:')) return null;
+  return isAbsolute(text) ? text : resolve(base, text);
 }
 
 /** The realm's base and the origin a token is minted at: `/realm/<id>` is kept, anything else refused. */
@@ -218,27 +314,71 @@ export function planFor(files: DemoFiles, base: string, testUser: string) {
     { method: 'POST', path: `${base}/admin-api/config/set`, why: 'let one browser hold several accounts', body: MULTIPLE_ACCOUNTS },
     { method: 'GET', path: idpMetadataUrl(base, files.realm), body: undefined, why: `fetch the IdP metadata into ${files.idpMetadata}` },
   ];
-  if (files.signals !== false && files.ssfTransmitter) calls.splice(calls.length - 1, 0, ...ssfCalls(files, base, '<the RP certificate>'));
-  if (testUser) calls.push({ method: 'POST', path: `${base}/admin-api/users/create`, why: `create the test user ${testUser}`, body: { username: testUser } });
+  if (files.signals !== false && files.ssfTransmitter) calls.splice(3, 0, ...ssfCalls(files, base));
+  if (testUser) {
+    calls.push({ method: 'POST', path: `${base}/admin-api/users/create`, why: `create the test user ${testUser}`, body: { username: testUser } });
+    calls.push({
+      method: 'POST', path: `${base}/admin-api/policies/define-person-attribute`,
+      why: `define the realm's custom attribute ${TEST_ATTRIBUTE} (an admin:security token; unless it is defined)`,
+      body: { name: TEST_ATTRIBUTE, label: 'Attribute 1', syntax: 'string', multiValued: false },
+    });
+    calls.push({
+      method: 'POST', path: `${base}/admin-api/users/set-attribute`, why: `give ${testUser} ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE}`,
+      body: { user: testUser, attribute: TEST_ATTRIBUTE, value: TEST_ATTRIBUTE_VALUE },
+    });
+  }
   return calls;
 }
 
-/**
- * The Shared Signals receiver's access, authenticated by the RP's certificate over mutual TLS: declare
- * the SSF write scope (which includes read; iya-sts reads a certificate's scopes literally), hold the
- * role that authorizes it, trust the self-signed certificate at the handshake, and store it on the
- * application so the handshake's certificate IS this application.
- */
-export function ssfCalls(files: DemoFiles, base: string, certificatePem: string) {
+/** The scope the application declares and the role that authorizes its stream. */
+export function ssfGrants(files: DemoFiles, base: string) {
   return [
     { method: 'POST', path: `${base}/admin-api/applications/add`, why: 'declare the Shared Signals write scope',
       body: { application: files.realm, attribute: 'oauthAllowedScope', value: 'ssf.manage' } },
     { method: 'POST', path: `${base}/admin-api/roles/add-member`, why: 'hold SSF_MANAGE, which authorizes it',
       body: { role: 'SSF_MANAGE', kind: 'application', member: files.realm } },
-    { method: 'POST', path: `${base}/admin-api/tls/trust/add`, why: 'trust the RP certificate at the TLS handshake',
-      body: { certificates: certificatePem } },
-    { method: 'POST', path: `${base}/admin-api/applications/add-certificate`, why: 'store the RP certificate on the application',
-      body: { application: files.realm, certificate: certificatePem } },
+  ];
+}
+
+/**
+ * Every Shared Signals call, as `--dry-run` lists them: the grants, the realm-issued TLS client
+ * certificate, and the retirement of the RP certificate earlier versions pinned.
+ */
+export function ssfCalls(files: DemoFiles, base: string) {
+  const where = files.ssfClientKey ?? SSF_CLIENT_KEY;
+  const cert = files.ssfClientCert ?? SSF_CLIENT_CERT;
+  return [
+    ...ssfGrants(files, base),
+    { method: 'GET', path: `${base}/admin-api/applications?application=${encodeURIComponent(files.realm)}`,
+      why: 'is the certificate in ssf.clientCertificate one this application holds? then it is kept', body: undefined },
+    { method: 'POST', path: `${base}/admin-api/applications/issue-tls-client-certificate`,
+      why: `otherwise have the realm issue the receiver its TLS client certificate into ${where} (0600) and ${cert}`,
+      body: { application: files.realm, password: '<one-time, generated>', keyAlg: 'ec-p256', label: SSF_CLIENT_LABEL } },
+    { method: 'POST', path: `${base}/admin-api/tls/trust/remove`,
+      why: 'then stop trusting the RP\'s self-signed certificate at the handshake (added by earlier versions)',
+      body: { fingerprint: '<SHA-256 of the RP certificate>' } },
+    { method: 'POST', path: `${base}/admin-api/applications/remove-certificate`,
+      why: 'and take it off the application\'s entry (stored by earlier versions)',
+      body: { application: files.realm, sha256: '<SHA-256 of the RP certificate>' } },
+  ];
+}
+
+/** What `--pep` does, for `--dry-run`. No key and no request leaves here. */
+export function pepPlan(files: DemoFiles, base: string, name: string, mode: string): string[] {
+  const app = files.realm;
+  return [
+    `GET  ${base}/admin-api/users?user=${name}  # create the service account unless it exists`,
+    `POST ${base}/admin-api/users/create  # ${name}: a service account, owned by admin-write, no credential`,
+    `POST ${base}/admin-api/groups/add-member  # ${name} in ${PEP_GROUP}`,
+    `# make a P-256 key in ${PEP_KEY} beside the configuration (0600) unless one is there`,
+    `POST ${base}/admin-api/xacml/issue-pep-credential  # its certificate request, bound to ${app} (a new key or account)`,
+    `POST ${base}/admin-api/xacml/set-pep-application  # or, with both kept, the binding to ${app} again`,
+    `POST ${base}/admin-api/xacml/authzen/set-attribute  # subject.acr -> ${ACR_ATTRIBUTE}`,
+    `POST ${base}/admin-api/applications/fga-create-policy  # ${app}'s own policy, unless it has one`,
+    `POST ${base}/admin-api/xacml/import-alfa  # the demo policy into it (while ${app} enforces none, or this script's own)`,
+    `POST ${base}/admin-api/applications/fga-enable  # ${app} enforces its own policy (the realm root is never touched)`,
+    `POST ${base}/admin-api/applications/add  # ${PEP_EVENT} in ssfAllowedEvents, only if ${app} restricts them`,
+    `# write "pep": {"name": "${name}", "mode": "${mode}", "assertionKey": "${PEP_KEY_IN_SECTION}"} into the configuration`,
   ];
 }
 
@@ -257,8 +397,8 @@ async function json(url: string, ca: string | undefined, init: { method?: string
 
 const errorsOf = (body: Record<string, unknown>) => ([] as unknown[]).concat(body.errors ?? []).map(String);
 
-async function mintAdminToken(origin: string, base: string, ca: string | undefined, secret: string): Promise<string> {
-  const form = new URLSearchParams({ grant_type: 'client_credentials', scope: 'admin:read admin:write', resource: `${base}/admin-api` });
+async function mintAdminToken(origin: string, base: string, ca: string | undefined, secret: string, scope = 'admin:read admin:write'): Promise<string> {
+  const form = new URLSearchParams({ grant_type: 'client_credentials', scope, resource: `${base}/admin-api` });
   const reply = await json(`${base}/oauth2/token`, ca, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: `Basic ${Buffer.from(`sts-api-client:${secret}`).toString('base64')}` },
@@ -319,6 +459,303 @@ export function containerPort(cwd = repoRoot): string | undefined {
  * and reply URL this run registers. The file on disk is not what is written: a loopback realm is a
  * different application on a different port.
  */
+type ApiBody = Record<string, unknown>;
+type ApiReply = { status: number; body: ApiBody };
+type ApiFn = (path: string, body: unknown, security?: boolean) => Promise<ApiReply>;
+
+/** An admin-api act that worked, or one refused only because it is already so (`allow` is in the words). */
+function okAnswer(answer: ApiReply, what: string, allow = ''): boolean {
+  const body = answer.body;
+  if (answer.status === 200 && body.ok !== false) return true;
+  const words = `${errorsOf(body).join(' ')} ${String(body.why ?? '')}`.toLowerCase();
+  if (allow && words.includes(allow)) return false;
+  throw new Error(`${what}: refused (${answer.status}): ${JSON.stringify(body).slice(0, 400)}`);
+}
+
+/** SHA-256 of a PEM's first certificate, lowercase hex: how iya-sts names a trust anchor and a stored certificate. */
+export function pemSha256(pem: string): string {
+  const body = pem.split('-----BEGIN CERTIFICATE-----')[1]?.split('-----END CERTIFICATE-----')[0];
+  if (body === undefined) throw new Error('the certificate holds no CERTIFICATE block');
+  return createHash('sha256').update(Buffer.from(body.replace(/\s/g, ''), 'base64')).digest('hex');
+}
+
+/** Uppercase hex without leading zeros, as `page.mtls.certificates[].serialHex` is compared. */
+function serialKey(hex: string): string {
+  return hex.replace(/:/g, '').toUpperCase().replace(/^0+/, '');
+}
+
+function certificateIdentity(path: string): { subject: string; issuer: string; serial: string } | undefined {
+  try {
+    const cert = new X509Certificate(readFileSync(path));
+    return { subject: cert.subject, issuer: cert.issuer, serial: serialKey(cert.serialNumber) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Serials the realm issued this application and has not revoked. Null when this iya-sts does not say. */
+async function heldSerials(get: (path: string) => Promise<ApiBody>, application: string): Promise<string[] | null> {
+  const page = ((await get(`/applications?application=${encodeURIComponent(application)}`)).page ?? {}) as ApiBody;
+  const mtls = page.mtls;
+  if (!mtls || typeof mtls !== 'object' || !Array.isArray((mtls as ApiBody).certificates)) return null;
+  return ((mtls as ApiBody).certificates as unknown[]).flatMap((one) => {
+    if (!one || typeof one !== 'object') return [];
+    const row = one as ApiBody;
+    if (['revoked', 'expired'].includes(String(row.state ?? '').toLowerCase())) return [];
+    return [serialKey(String(row.serialHex ?? ''))];
+  });
+}
+
+function writeSection(configPath: string, key: 'ssf' | 'pep', fill: (section: ApiBody) => void): void {
+  const raw = JSON.parse(readFileSync(configPath, 'utf8')) as ApiBody;
+  const existing = raw[key];
+  const section: ApiBody = existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...(existing as ApiBody) } : {};
+  fill(section);
+  raw[key] = section;
+  writeFileSync(configPath, `${JSON.stringify(raw, null, 2)}\n`);
+}
+
+/** `ssf.clientCertificate` and `ssf.clientKey`, unless the configuration names its own already. */
+function writeSsfClientSection(configPath: string): void {
+  writeSection(configPath, 'ssf', (section) => {
+    if (section.clientCertificate === undefined) section.clientCertificate = `file:${SSF_CLIENT_CERT}`;
+    if (section.clientKey === undefined) section.clientKey = `file:${SSF_CLIENT_KEY}`;
+  });
+}
+
+/** The `pep` section: name, mode and key. Other members of the section and of the file are kept. */
+function writePepSection(configPath: string, name: string, mode: string): void {
+  writeSection(configPath, 'pep', (section) => {
+    section.name = name;
+    section.mode = mode;
+    section.assertionKey = PEP_KEY_IN_SECTION;
+  });
+}
+
+/**
+ * The realm's custom attribute attr1, and the test user's value of it, which GET /attribute-protected
+ * is decided on. Defining it needs `admin:security`. A Security Administrator refusal is not fatal:
+ * the value is tried anyway. Answers whether the test user now holds the value.
+ */
+export async function setTestAttribute(api: ApiFn, user: string): Promise<boolean> {
+  let defined: ApiReply;
+  try {
+    defined = await api('/policies/define-person-attribute', {
+      name: TEST_ATTRIBUTE, label: 'Attribute 1', syntax: 'string', multiValued: false,
+      description: "The demo's attribute-protected resource is permitted when this is abc123.",
+    }, true);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!message.includes('403') || !message.toLowerCase().includes('security administrator')) throw err;
+    defined = { status: 403, body: { errors: ['Only a Security Administrator may make this change'] } };
+  }
+  const words = errorsOf(defined.body).join(' ').toLowerCase();
+  const notAllowed = defined.status === 403 && words.includes('security administrator');
+  if (!notAllowed && !(defined.status === 200 && defined.body.ok !== false)) {
+    if (!words.includes('already') && !words.includes('exists')) {
+      throw new Error(`defining the custom attribute ${TEST_ATTRIBUTE}: refused (${defined.status}): ${JSON.stringify(defined.body).slice(0, 400)}`);
+    }
+  }
+  let answered: ApiReply;
+  try {
+    answered = await api('/users/set-attribute', { user, attribute: TEST_ATTRIBUTE, value: TEST_ATTRIBUTE_VALUE });
+  } catch (err) {
+    answered = { status: 0, body: { errors: [err instanceof Error ? err.message : String(err)] } };
+  }
+  if (answered.status === 200 && answered.body.ok !== false) {
+    console.log(`${user} has ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE} (a custom attribute of the realm).`);
+    return true;
+  }
+  if (notAllowed) {
+    console.log(`The custom attribute ${TEST_ATTRIBUTE} is not defined, and this credential cannot define it:`);
+    console.log('sts-api-client no longer holds SECURITY_ADMIN here (iya-sts seeds it there; an operator took it');
+    console.log('out). Put it back on Roles, or sign in to the console as a Security Administrator');
+    console.log('(the bootstrap administrator is), open Directory > Policies > Attribute policy > Custom');
+    console.log(`attributes, and add ${TEST_ATTRIBUTE} (label "Attribute 1", syntax string, one value). Then run`);
+    console.log(`this script again to give ${user} ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE}.`);
+  } else {
+    console.log(`${user} does not have ${TEST_ATTRIBUTE} yet: ${errorsOf(answered.body).join(' ').slice(0, 300)}`);
+  }
+  return false;
+}
+
+/** A P-256 key made here with openssl, created 0600. Neither it nor its contents are printed. */
+export function makePepKey(keyFile: string): void {
+  mkdirSync(dirname(keyFile), { recursive: true });
+  const old = umask(0o077);
+  let made;
+  try {
+    made = spawnSync('openssl', ['genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256', '-out', keyFile], { encoding: 'utf8' });
+  } finally {
+    umask(old);
+  }
+  if (made.status !== 0) throw new Error('openssl could not make the PEP\'s key (is openssl installed?)');
+  chmodSync(keyFile, 0o600);
+}
+
+/** The key's certificate request: the one thing about the key that leaves this machine. */
+function pepCsr(keyFile: string, name: string): string {
+  const work = mkdtempSync(`${tmpdir()}/wsfed-pep-`);
+  try {
+    const csr = resolve(work, 'pep.csr');
+    const asked = spawnSync('openssl', ['req', '-new', '-key', keyFile, '-subj', `/CN=${name}`, '-out', csr], { encoding: 'utf8' });
+    if (asked.status !== 0) throw new Error('openssl could not make the PEP\'s certificate request from its key');
+    return readFileSync(csr, 'utf8');
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The Shared Signals receiver's TLS client certificate, issued by the realm to the application.
+ * The key goes to `ssf.clientKey` (0600, decrypted with openssl, never printed) and the certificate
+ * and its chain to `ssf.clientCertificate`. A certificate this application still holds is kept.
+ * Answers whether one was issued.
+ */
+export async function issueSsfClientCertificate(api: ApiFn, get: (path: string) => Promise<ApiBody>, files: DemoFiles, configPath: string): Promise<boolean> {
+  const keyPath = files.ssfClientKey;
+  const certPath = files.ssfClientCert;
+  if (!keyPath || !certPath) {
+    console.log('ssf.clientCertificate and ssf.clientKey are given inline or from the environment; they are yours and left as they are.');
+    return false;
+  }
+  if (existsSync(certPath) && existsSync(keyPath)) {
+    const fields = certificateIdentity(certPath);
+    const held = await heldSerials(get, files.realm);
+    const issuedHere = Boolean(fields) && fields!.subject !== fields!.issuer;
+    if (issuedHere && (held === null || held.includes(fields!.serial))) {
+      console.log(`The Shared Signals client certificate in ${certPath} is one ${files.realm} holds (serial ${fields!.serial}); kept.`);
+      writeSsfClientSection(configPath);
+      return false;
+    }
+  }
+  const password = randomBytes(24).toString('base64url');
+  const answered = await api('/applications/issue-tls-client-certificate', {
+    application: files.realm, password, keyAlg: 'ec-p256', label: SSF_CLIENT_LABEL,
+  });
+  const body = answered.body;
+  if (!body.ok) {
+    const shown = { ...body };
+    delete shown.files;
+    throw new Error(`issuing ${files.realm} a TLS client certificate for Shared Signals was refused: ${JSON.stringify(shown).slice(0, 400)}`);
+  }
+  const filesBody = (body.files ?? {}) as ApiBody;
+  const encrypted = String(((filesBody.key ?? {}) as ApiBody).text ?? '');
+  const issued = (body.certificate ?? {}) as ApiBody;
+  const leaf = String(issued.certificatePem ?? '');
+  const chain = issued.chainPem;
+  if (!encrypted || !leaf) throw new Error('the issued certificate\'s answer carried no key or certificate');
+  mkdirSync(dirname(keyPath), { recursive: true });
+  closeSync(openSync(keyPath, 'w', 0o600));
+  const done = spawnSync('openssl', ['pkey', '-passin', 'env:WSFED_SSF_CLIENT_KEY_PASSWORD', '-out', keyPath], {
+    input: encrypted, encoding: 'utf8', env: { ...process.env, WSFED_SSF_CLIENT_KEY_PASSWORD: password },
+  });
+  if (done.status !== 0) throw new Error(`the issued key could not be opened: ${(done.stderr ?? '').trim().slice(0, 200)}`);
+  chmodSync(keyPath, 0o600);
+  const extras = (Array.isArray(chain) ? chain : [chain]).filter((pem): pem is string => typeof pem === 'string' && pem.trim() !== '' && pem.trim() !== leaf.trim());
+  writeFileSync(certPath, [leaf, ...extras].map((pem) => (pem.endsWith('\n') ? pem : `${pem}\n`)).join(''));
+  writeSsfClientSection(configPath);
+  const implicit = String(issued.implicitName ?? '') || `urn:sts:application:${files.realm}`;
+  console.log(`Issued ${files.realm} a TLS client certificate from the realm's CA for Shared Signals (serial ${String(issued.serialHex ?? '?')},`);
+  console.log(`  ${implicit}); wrote ${keyPath} (0600) and ${certPath},`);
+  console.log('  and named them in ssf.clientKey and ssf.clientCertificate.');
+  return true;
+}
+
+/**
+ * Removes the process-wide client-certificate trust anchor and the certificate stored on the
+ * application's entry that earlier versions pinned for the RP's self-signed certificate. A missing
+ * anchor, a missing stored certificate, or a 403 does not stop the run.
+ */
+export async function retirePinnedCertificate(api: ApiFn, files: DemoFiles): Promise<string[]> {
+  if (!existsSync(files.cert)) return [];
+  const fingerprint = pemSha256(readFileSync(files.cert, 'utf8'));
+  const colon = fingerprint.match(/.{2}/g)!.join(':').toUpperCase();
+  const removed: string[] = [];
+  const steps: Array<{ path: string; body: unknown; what: string; absent: string[] }> = [
+    { path: '/tls/trust/remove', body: { fingerprint: colon }, what: 'the client-certificate trust anchor', absent: ['holds no anchor', 'STS-TLS-0016'] },
+    { path: '/applications/remove-certificate', body: { application: files.realm, sha256: fingerprint }, what: 'the certificate stored on the application', absent: ['stores no certificate', 'STS-ADMIN-0900'] },
+  ];
+  for (const step of steps) {
+    let reply: ApiReply;
+    try {
+      reply = await api(step.path, step.body);
+    } catch (err) {
+      console.log(`Could not remove ${step.what} for the RP certificate (SHA-256 ${colon}): ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    const words = `${errorsOf(reply.body).join(' ')} ${String(reply.body.code ?? '')}`;
+    if (reply.body.ok) removed.push(step.what);
+    else if (!step.absent.some((marker) => words.toLowerCase().includes(marker.toLowerCase()))) {
+      console.log(`Removing ${step.what} for the RP certificate (SHA-256 ${colon}) was refused: ${words.trim().slice(0, 300)}`);
+    }
+  }
+  if (removed.length) {
+    console.log(`Retired ${removed.join(' and ')} for the RP's self-signed certificate (SHA-256 ${colon}): the receiver uses the realm-issued one.`);
+  }
+  return removed;
+}
+
+/** docs/remote-pep.md steps 2 to 6. An account, a key and a policy that are there are kept. */
+export async function setupPep(api: ApiFn, get: (path: string) => Promise<ApiBody>, files: DemoFiles, configPath: string, name: string, mode: string): Promise<void> {
+  const app = files.realm;
+  const madeAccount = (await get(`/users?user=${encodeURIComponent(name)}`)).known !== true;
+  if (madeAccount) {
+    okAnswer(await api('/users/create', {
+      username: name, invent: false, credential: 'none', serviceAccount: true,
+      owners: ['admin-write'], attributes: { cn: name, displayName: name },
+    }), `creating the service account ${name}`);
+    console.log(`Created the PEP's service account ${name}.`);
+  } else {
+    console.log(`The PEP's service account ${name} already exists.`);
+  }
+  okAnswer(await api('/groups/add-member', { group: PEP_GROUP, member: name }), `adding ${name} to ${PEP_GROUP}`, 'already');
+  const keyFile = resolve(dirname(resolve(configPath)), PEP_KEY);
+  const madeKey = !existsSync(keyFile);
+  if (madeKey) {
+    makePepKey(keyFile);
+    console.log(`Generated the PEP's P-256 key in ${keyFile} (readable by you only).`);
+  }
+  if (madeKey || madeAccount) {
+    okAnswer(await api('/xacml/issue-pep-credential', { name, csr: pepCsr(keyFile, name), application: app }), 'certifying the PEP\'s key');
+    console.log(`Certified the PEP's key and bound ${name} to ${app}.`);
+  } else {
+    okAnswer(await api('/xacml/set-pep-application', { name, application: app }), `binding ${name} to ${app}`);
+    console.log(`Kept the PEP's key; ${name} is bound to ${app}.`);
+  }
+  okAnswer(await api('/xacml/authzen/set-attribute', { object: 'subject', property: 'acr', attributeId: ACR_ATTRIBUTE }), 'the catalogue row subject.acr');
+  const pagePath = `/applications?application=${encodeURIComponent(app)}`;
+  let page = ((await get(pagePath)).page ?? {}) as ApiBody;
+  let fga = (page.fga ?? {}) as ApiBody;
+  const policyOf = (row: ApiBody) => ((row.policy ?? {}) as ApiBody);
+  let currentId = String(policyOf(fga).policyId ?? '');
+  if (fga.enforced === true && !OWN_POLICY_IDS.includes(currentId as typeof OWN_POLICY_IDS[number])) {
+    console.log(`${app} already enforces a policy of its own (${currentId || 'unnamed'}); it is left as it is.`);
+  } else if (fga.enforced === true) {
+    const policy = String(policyOf(fga).name ?? fga.reference ?? '');
+    okAnswer(await api('/xacml/import-alfa', { name: policy, alfa: ordersPolicy() }), `writing ${policy}`);
+    console.log(`${app} enforces this script's policy ${policy}; it now holds the current version.`);
+  } else {
+    okAnswer(await api('/applications/fga-create-policy', { application: app }), `${app}'s own policy`, 'already');
+    page = ((await get(pagePath)).page ?? {}) as ApiBody;
+    fga = (page.fga ?? {}) as ApiBody;
+    const policy = String(policyOf(fga).name ?? fga.reference ?? '');
+    if (!policy) throw new Error(`${app}'s page names no policy of its own: ${JSON.stringify(fga).slice(0, 300)}`);
+    okAnswer(await api('/xacml/import-alfa', { name: policy, alfa: ordersPolicy() }), `writing ${policy}`);
+    okAnswer(await api('/applications/fga-enable', { application: app }), `enforcing ${app}'s own policy`);
+    console.log(`${app} now enforces its own policy ${policy}: read on an order needs an acr; read on ${ATTRIBUTE_PROTECTED} needs ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE}; anything else is denied.`);
+  }
+  const attributes = (page.attributes ?? {}) as ApiBody;
+  let allowed: unknown = attributes.ssfAllowedEvents ?? [];
+  if (typeof allowed === 'string') allowed = [allowed];
+  if (Array.isArray(allowed) && allowed.length > 0 && !allowed.includes(PEP_EVENT)) {
+    okAnswer(await api('/applications/add', { application: app, attribute: 'ssfAllowedEvents', value: PEP_EVENT }), 'letting pep-policies-changed through ssfAllowedEvents', 'already');
+    console.log(`Added ${PEP_EVENT} to ${app}'s ssfAllowedEvents.`);
+  }
+  writePepSection(configPath, name, mode);
+  console.log(`Wrote a ${mode} pep section into ${configPath}.`);
+}
+
 export function metadataFor(configPath: string, realm: string, replyUrl: string): string {
   const raw = JSON.parse(readFileSync(configPath, 'utf8')) as WsFedConfig;
   delete raw.idpCa;
@@ -352,6 +789,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     for (const c of planFor(files, base, args.testUser)) {
       console.log(`${c.method} ${c.path}  # ${c.why}${c.body ? `\n${JSON.stringify(c.body, null, 2)}` : ''}`);
     }
+    if (args.pep) {
+      for (const line of pepPlan(files, base, args.pepName, args.pep)) console.log(line);
+    }
     return;
   }
 
@@ -382,11 +822,23 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const secret = process.env.ADMIN_API_CLIENT_SECRET || process.env.STS_ADMIN_API_CLIENT_SECRET || '';
   if (!secret) throw new Error('neither ADMIN_API_CLIENT_SECRET nor STS_ADMIN_API_CLIENT_SECRET is set, so no /admin-api token can be minted.');
   const token = await mintAdminToken(origin, base, ca, secret);
-  const api = (path: string, body: unknown) => json(`${base}/admin-api${path}`, ca, {
-    method: 'POST',
-    headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${token}` },
-    body: JSON.stringify(body),
-  });
+  let securityToken = '';
+  const api: ApiFn = async (path, body, security = false) => {
+    // Defining a custom attribute needs admin:security. That token is minted only for that call.
+    let bearer = token;
+    if (security) {
+      if (!securityToken) securityToken = await mintAdminToken(origin, base, ca, secret, 'admin:read admin:security');
+      bearer = securityToken;
+    }
+    return json(`${base}/admin-api${path}`, ca, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${bearer}` },
+      body: JSON.stringify(body),
+    });
+  };
+  const get = async (path: string) => (await json(`${base}/admin-api${path}`, ca, {
+    headers: { accept: 'application/json', authorization: `Bearer ${token}` },
+  })).body;
   const [create, addReply] = planFor(files, base, args.testUser);
   const created = await api('/applications/create', create!.body);
   if (created.body.ok) {
@@ -408,16 +860,15 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   // 3b. The Shared Signals receiver's access. `"signals": false` does not register roles or read a transmitter.
   if (files.signals !== false && files.ssfTransmitter) {
-    const certificatePem = readFileSync(files.cert, 'utf8');
-    for (const call of ssfCalls(files, base, certificatePem)) {
+    for (const call of ssfGrants(files, base)) {
       const r = await api(call.path.slice(`${base}/admin-api`.length), call.body);
       const errors = errorsOf(r.body).join(' ');
-      // Each step is idempotent from here: a value already there, a member already holding the role, an
-      // anchor already installed, a certificate already stored on this entry.
       if (!r.body.ok && !/already/i.test(errors)) throw new Error(`${call.why}: refused: ${JSON.stringify(r.body).slice(0, 400)}`);
       if (!r.body.ok) console.log(`  ${call.why}: already so (${errors.slice(0, 160)})`);
     }
-    console.log(`Shared Signals: ${files.realm} holds SSF_MANAGE and authenticates to /ssf/* with its own certificate (mutual TLS).`);
+    await issueSsfClientCertificate(api, get, files, args.config);
+    await retirePinnedCertificate(api, files);
+    console.log(`Shared Signals: ${files.realm} holds SSF_MANAGE and authenticates to /ssf/* with the TLS client certificate its realm issued it (mutual TLS).`);
   }
 
   // 4. The IdP metadata, for the library.
@@ -458,6 +909,12 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
         console.log(`Generated a password for ${args.testUser}; it is in ${saved} (readable by you only).`);
       }
     }
+    await setTestAttribute(api, args.testUser);
+  }
+  if (args.pep) {
+    await setupPep(api, get, files, args.config, args.pepName, args.pep);
+    console.log(`pep:  ${args.pepName}, ${args.pep} (GET /orders/<id> needs a sign-in with an acr; any other method is denied;`);
+    console.log(`      GET /${ATTRIBUTE_PROTECTED} needs ${TEST_ATTRIBUTE}=${TEST_ATTRIBUTE_VALUE} in the directory)`);
   }
   console.log('Done. Start the demo with: docker compose up --build');
 }

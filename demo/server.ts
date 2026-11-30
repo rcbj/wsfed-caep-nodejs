@@ -26,18 +26,23 @@
 //   POST /u/<a>/logout    signs that account out of this application; the others stay
 //   POST /logout          signs every account in this browser out of this application; ?idp=1 then signs
 //                         out at the identity provider too (wa=wsignout1.0)
-//   GET  /live-status     signedIn, subject, receiver, and events of type and jti. No tokens.
+//   GET  /attribute-protected   the PEP: read on attribute-protected/attr1. 401 signed out, else httpStatus()
+//   GET  /orders/<id>     read on that order; any other method is write. No extra slash.
+//   GET  /pep-status      the embedded PEP's status, or {"configured":false}. No secret.
+//   GET  /live-status     signedIn, subject (the username, not the opaque sub), receiver, events, and pep.
 //   GET  /healthz         for the container's health check
 //
 // SHARED SIGNALS: with an `ssf` block, and `signals` not false, the demo is also a CAEP and RISC receiver
 // (the library's SignalsReceiver): one poll stream at the identity provider, authenticated by mutual TLS
-// with the relying party's own key pair. `"signals": false` turns that off. The receiver is not started,
+// with the receiver's own TLS identity (`ssf.clientCertificate` and `ssf.clientKey`), or the relying
+// party's key pair when those are absent. `"signals": false` turns that off. The receiver is not started,
 // and transmitter metadata is not required, even when `ssf` is present. Sign-in is unchanged. The default
 // is on. An event that revokes a session, or disables, purges or compromises an account, ENDS the matching
 // local sessions here, and their open tabs are told at once. iya-sts main sets the assertion SessionIndex
 // to the assertion id. A CAEP session-revoked subject names the sign-on session, so the index finds nobody
 // and onEndSessions is not asked to drop the login. This demo ends its one session from the event handler,
-// as wsfed-caep-java does in Demo.java.
+// as wsfed-caep-java does in Demo.java. A `pep` section is the embedded PEP. The demo passes it to the
+// receiver and decides /attribute-protected and /orders/<id> with decideSession.
 //
 // Three cookies. `wsfed_pending` holds the outstanding sign-in ids (the `id` in each wctx), HMAC-signed,
 // scoped to the reply URL, and SameSite=None: the identity provider posts the sign-in response from a
@@ -50,8 +55,9 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { EVENT, RelyingParty, SignalsReceiver, WsFedError, type SignalEvent, type WsFedLogin } from 'wsfed-caep-nodejs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { EVENT, RelyingParty, SignalsReceiver, WsFedError, ssfTlsClient, statusMap, usernameOf, type AccessRequest, type SignalEvent, type WsFedLogin } from 'wsfed-caep-nodejs';
+import { decisionPage, siteNav, userMenu } from './access.ts';
 import { onPort } from '../scripts/redirects.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -65,7 +71,10 @@ const STYLES = readFileSync(resolve(here, 'public/styles.css'));
 const APP_JS = readFileSync(resolve(here, 'public/app.js'));
 const FILE = (() => {
   try {
-    return JSON.parse(readFileSync(CONFIG, 'utf8')) as { realm?: string; replyUrl?: string; signals?: boolean; ssf?: { transmitter?: string; pollIntervalMs?: number } };
+    return JSON.parse(readFileSync(CONFIG, 'utf8')) as {
+      realm?: string; replyUrl?: string; signals?: boolean;
+      ssf?: { transmitter?: string; pollIntervalMs?: number; addSubjects?: boolean };
+    };
   } catch (err) {
     console.warn(`cannot read ${CONFIG}: ${(err as Error).message}`);
     return {};
@@ -179,6 +188,8 @@ function logFor(sid: string, entry: LoggedEvent): void {
 // THE RECEIVER, started once the service provider is loaded. Its state is shown on the home page.
 let receiver: SignalsReceiver | undefined;
 let receiverState = FILE.signals === false ? 'signals are off' : SSF ? 'starting' : 'not configured (no ssf block in the configuration file)';
+/** What the events tab says the receiver presents. The realm-issued certificate replaces the RP's own. */
+let receiverTls = 'this service provider\'s own certificate';
 /** Accepted events for GET /live-status: type and jti only. No tokens. */
 const liveEvents: Array<{ type: string; jti: string }> = [];
 
@@ -208,18 +219,24 @@ function startReceiver(rp: RelyingParty): void {
     return;
   }
   if (!SSF || receiver) return;
+  const identity = ssfTlsClient(rp.config);
+  if (!identity) {
+    receiverState = 'not running: no TLS client identity (ssf.clientCertificate and ssf.clientKey, or the relying party\'s key pair)';
+    return;
+  }
+  if (rp.config.ssfClientCertificate) receiverTls = 'the certificate the realm issued this application';
   const r = new SignalsReceiver({
     transmitter: SSF.transmitter!,
-    // Mutual TLS with the relying party's own key pair: no secret, nothing to rotate but the key.
+    // Mutual TLS. The realm-issued pair when the configuration names one, else the relying party's.
     tls: {
       ...(rp.config.idpCa ? { ca: rp.config.idpCa } : {}),
-      ...(rp.config.certificate && rp.config.privateKey ? {
-        cert: rp.config.certificate.toString(),
-        key: rp.config.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
-      } : {}),
+      cert: identity.cert,
+      key: identity.key,
     },
     description: `wsfed-caep-nodejs demo (${rp.config.realm})`,
     ...(SSF.pollIntervalMs ? { pollIntervalMs: SSF.pollIntervalMs } : {}),
+    ...(SSF.addSubjects !== undefined ? { addSubjects: SSF.addSubjects } : {}),
+    ...(rp.pep() ? { pep: rp.pep() } : {}),
     onEndSessions: (ids: string[], event: SignalEvent) => {
       for (const sid of ids) {
         endSession(sid);
@@ -360,7 +377,7 @@ function page(title: string, body: string): string {
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">wsfed-caep-nodejs demo</a></header><main>
+<body><header><a href="/">wsfed-caep-nodejs demo</a>${siteNav()}</header><main>
 ${body}
 </main><footer>A traditional web application signing in with WS-Federation through <a href="https://www.npmjs.com/package/wsfed-caep-nodejs">wsfed-caep-nodejs</a>.</footer></body>
 </html>
@@ -411,7 +428,7 @@ ${notice ? `<p class="notice">${esc(notice)}</p>` : ''}
 <tr><th>Receiver</th><td>${esc(receiverState)}</td></tr>
 <tr><th>Stream status</th><td id="stream-status">${esc(streamStatus ? `${streamStatus.status} (${streamStatus.at})` : 'enabled')}</td></tr>
 ${stream ? `<tr><th>Stream</th><td>${esc(stream.stream_id)}<br><small>poll delivery (RFC 8936) at ${esc(stream.delivery?.endpoint_url)}</small></td></tr>
-<tr><th>Authentication</th><td>mutual TLS with this service provider's own certificate</td></tr>
+<tr><th>Authentication</th><td>mutual TLS with ${esc(receiverTls)}</td></tr>
 <tr><th>Delivers</th><td>${delivered.map((t) => `<span class="badge ${familyOf(t).toLowerCase()}">${familyOf(t)}</span> ${esc(shortType(t))}`).join('<br>') || '(nothing yet)'}</td></tr>` : ''}
 <tr><th>Ends this session on</th><td>session-revoked, account-disabled, account-purged, credential-compromise, sessions-revoked</td></tr>
 </table>
@@ -429,8 +446,8 @@ ${stream ? `<form method="post" action="${base}/signals/verify" class="inline" i
 /** The browser's accounts: switch between them, add another, sign one or all out. */
 function accountBar(accounts: Array<{ session: Session }>, current: Session): string {
   const items = accounts.map(({ session: a }) => a === current
-    ? `<li aria-current="true"><strong>${esc(a.login.nameId)}</strong></li>`
-    : `<li><a href="/u/${esc(a.account)}/">${esc(a.login.nameId)}</a></li>`).join('');
+    ? `<li aria-current="true"><strong>${esc(usernameOf(a.login))}</strong></li>`
+    : `<li><a href="/u/${esc(a.account)}/">${esc(usernameOf(a.login))}</a></li>`).join('');
   return `<nav class="accounts" aria-label="Accounts in this browser">
 <span class="accounts-label">Signed in here:</span> <ul>${items}</ul>
 <a class="button small" href="/login?add=1">Add another account</a>
@@ -458,7 +475,7 @@ function home(session: Session | undefined, rp: RelyingParty | undefined, proble
 <h2>Claims</h2>
 ${rows ? `<table class="facts">${rows}</table>` : '<p>The identity provider released no claims.</p>'}`;
     const count = session.signals.length;
-    return page('Signed in', `<h1>Signed in as ${esc(l.nameId)}</h1>
+    return page('Signed in', `${userMenu(l)}<h1>Signed in as ${esc(usernameOf(l))}</h1>
 ${accountBar(accounts, session)}
 ${gone ? `<p class="notice">${esc(gone)}</p>` : ''}
 ${tabs(base, tab, count)}
@@ -473,7 +490,7 @@ ${problem ? `<p class="problem">${esc(problem)}</p>` : ''}
 <p>The passive requestor profile: this application sends the browser to ${esc(rp?.idp.entityId ?? 'the identity provider')} with
 <code>wa=wsignin1.0</code>, asking for a <strong>SAML 2.0 assertion</strong>, and the identity provider posts it back to the reply URL
 inside a WS-Trust RequestSecurityTokenResponse.</p>
-<p class="buttons"><a class="button primary" href="/login">Sign in</a></p>
+<p class="buttons"><a class="button primary" href="/login">Sign in with WS-Federation</a></p>
 <p><a href="/FederationMetadata/2007-06/FederationMetadata.xml">This relying party's federation metadata</a></p>`);
 }
 
@@ -514,11 +531,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/healthz') return send(res, 200, 'ok', { 'content-type': 'text/plain' });
   if (url.pathname === '/live-status' && method === 'GET') {
     const who = accountsOf(req)[0]?.session.login;
+    const pep = statusMap((await relyingParty().catch(() => undefined))?.pep());
     const body = {
       signedIn: Boolean(who),
-      subject: who?.nameId ?? null,
+      subject: who ? usernameOf(who) : null,
       receiver: receiverState,
       events: liveEvents.map((event) => ({ type: event.type, jti: event.jti })),
+      ...(pep ? { pep } : {}),
     };
     return send(res, 200, JSON.stringify(body), { 'content-type': 'application/json', 'cache-control': 'no-store' });
   }
@@ -749,7 +768,34 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
+  if (url.pathname === '/attribute-protected') {
+    return enforce(req, res, { action: 'read', resourceType: 'attribute-protected', resourceId: 'attr1' });
+  }
+  const order = /^\/orders\/([^/]+)$/.exec(url.pathname);
+  if (order?.[1]) {
+    const action = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
+    return enforce(req, res, { action, resourceType: 'order', resourceId: decodeURIComponent(order[1]) });
+  }
+  if (url.pathname === '/pep-status' && method === 'GET') {
+    const pep = statusMap((await relyingParty().catch(() => undefined))?.pep());
+    const body = pep ?? { configured: false };
+    return send(res, 200, JSON.stringify(body), { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  }
+
   send(res, 404, page('Not found', '<h1>Not found</h1>'));
+}
+
+/**
+ * 401 when this browser has no signed-in account. Otherwise the PEP's status: 200 only for a Permit,
+ * 403 for a Deny or any failure. The first account in the browser's set is the one decided.
+ */
+async function enforce(req: IncomingMessage, res: ServerResponse, access: AccessRequest): Promise<void> {
+  const who = accountsOf(req)[0];
+  if (!who) return send(res, 401, page('Sign in', '<h1>Sign in</h1><p>Sign in to continue.</p>'));
+  const rp = await relyingParty();
+  const decision = await rp.decideSession(receiver, who.sid, who.session.login, access);
+  const html = `${userMenu(who.session.login)}${decisionPage(access, decision)}`;
+  return send(res, decision.httpStatus(), page(decision.isPermit() ? 'Allowed' : 'Not allowed', html));
 }
 
 const server = http.createServer((req, res) => {
@@ -760,5 +806,19 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(PORT, () => console.log(`wsfed-caep-nodejs demo on port ${PORT}, configuration ${CONFIG}`));
-for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => server.close(() => process.exit(0)));
+function shutdown(): void {
+  receiver?.stop();
+  const pending = rpPromise;
+  const finish = () => server.close(() => process.exit(0));
+  if (!pending) {
+    finish();
+    return;
+  }
+  pending.then((rp) => { void rp.pep()?.stop(); }, () => undefined).finally(finish);
+}
+
+// A test that imports this file must not bind a port. The demo is the process started as this file.
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  server.listen(PORT, () => console.log(`wsfed-caep-nodejs demo on port ${PORT}, configuration ${CONFIG}`));
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, shutdown);
+}

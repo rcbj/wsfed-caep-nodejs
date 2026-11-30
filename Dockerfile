@@ -4,7 +4,8 @@
 #
 # `docker build --target test` runs the suite in the Node image. That stage is not a parent of the
 # demo image, so `docker build .` and `docker compose build` do not run it.
-# The demo image compiles the library, then keeps the compiled library, its two runtime dependencies,
+# The demo image compiles the library, then keeps the compiled library, its runtime dependencies
+# (xml-crypto, @xmldom/xmldom, and iya-pep),
 # the demo (Node runs server.ts as it is), and the sources `node scripts/configure-iya-sts.ts` needs.
 # The iya-sts listener CA trust chain IS in the image: idpCa's file, demo/generated/idp-ca.pem, which
 # the install script (scripts/configure-iya-sts.ts) wrote before the build. The key pair and both
@@ -52,6 +53,9 @@ COPY packages/wsfed-caep-nodejs/src packages/wsfed-caep-nodejs/src
 # chain, so a fresh clone and CI still build; naming the file, or a glob that matches nothing, fails
 # the build in both builders. It comes last, so a new chain rebuilds nothing else.
 COPY demo demo
+# The install script, run in this image, makes the PEP key and decrypts the realm-issued
+# Shared Signals client key. Both use openssl. The password never appears on the command line.
+RUN apk add --no-cache openssl
 USER node
 EXPOSE 3000
 # PORT defaults to 3000 so a run that does not set it (the CI demo job) is still healthy.

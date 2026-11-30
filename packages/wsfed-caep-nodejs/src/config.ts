@@ -5,8 +5,10 @@
 // metadata); everything else the relying party needs is in that metadata. A WS-Federation sign-in request
 // is not signed, so a key pair is optional: it is what an encrypted assertion is decrypted with, what the
 // relying party's metadata publishes as its encryption key, and what the Shared Signals receiver can
-// present as a TLS client certificate. `signals` defaults to on. `false` tells the application not to
-// start that receiver. Sign-in does not read it. The relying party does not start a receiver by itself.
+// present as a TLS client certificate when `ssf.clientCertificate` is absent. `signals` defaults to on.
+// `false` tells the application not to start that receiver. Sign-in does not read it. The relying party
+// does not start a receiver by itself. A `pep` section, off unless present, is the embedded PEP; its
+// assertion key is a path the PEP reads, and it must not be this relying party's key.
 
 import { createPrivateKey, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -58,6 +60,23 @@ export interface WsFedConfig {
    * relying party does not start a receiver by itself.
    */
   signals?: boolean;
+  /**
+   * The Shared Signals receiver's own TLS identity, when it is not the relying party's key pair.
+   * `clientCertificate` and `clientKey` go together: a PEM or a file path (`file:` or relative to
+   * the configuration). The receiver presents them at the transmitter. Other members (`transmitter`,
+   * `addSubjects`, `pollIntervalMs`) are the application's.
+   */
+  ssf?: {
+    clientCertificate?: string;
+    clientKey?: string;
+    [key: string]: unknown;
+  };
+  /**
+   * The embedded PEP. Off unless present. `assertionKey` is a PEM, a `file:` path or a path relative
+   * to the configuration; the path is made absolute here and the PEP reads the file. `pdpUrl` defaults
+   * to the identity provider's entityID and `application` to the realm, applied when the PEP is built.
+   */
+  pep?: Record<string, unknown>;
 }
 
 /** The configuration with its files read and its defaults filled in. */
@@ -78,13 +97,33 @@ export interface ResolvedConfig {
    * so a configuration that leaves `signals` out still compares equal. Callers test `signals !== false`.
    */
   signals?: false;
+  /** The receiver's TLS client certificate, PEM, when `ssf.clientCertificate` is set. */
+  ssfClientCertificate?: string;
+  /** The receiver's TLS client key, PEM, when `ssf.clientKey` is set. */
+  ssfClientKey?: string;
+  /**
+   * The `pep` section, with `assertionKey`'s `file:` prefix removed and a relative path made absolute.
+   * The key file is not read here. Absent when the configuration has no `pep` section.
+   */
+  pep?: Record<string, unknown>;
+}
+
+/** The receiver's TLS client identity: `ssf.clientCertificate` and `ssf.clientKey`, else the relying party's key pair. */
+export function ssfTlsClient(config: ResolvedConfig): { cert: string; key: string } | undefined {
+  if (config.ssfClientCertificate && config.ssfClientKey) return { cert: config.ssfClientCertificate, key: config.ssfClientKey };
+  if (config.certificate && config.privateKey) {
+    const key = config.privateKey.export({ type: 'pkcs8', format: 'pem' });
+    return { cert: config.certificate.toString(), key: typeof key === 'string' ? key : key.toString() };
+  }
+  return undefined;
 }
 
 const looksLikePem = (v: string) => v.includes('-----BEGIN ');
 
 function material(value: string, baseDir: string, what: string): string {
-  if (looksLikePem(value)) return value;
-  const path = isAbsolute(value) ? value : resolve(baseDir, value);
+  const text = value.startsWith('file:') ? value.slice('file:'.length) : value;
+  if (looksLikePem(text)) return text;
+  const path = isAbsolute(text) ? text : resolve(baseDir, text);
   try {
     return readFileSync(path, 'utf8');
   } catch (err) {
@@ -158,7 +197,62 @@ export function resolveConfig(config: WsFedConfig, baseDir = process.cwd()): Res
   }
   if (config.idpCa) out.idpCa = material(config.idpCa, baseDir, 'idpCa');
   if (config.idpEntityId) out.idpEntityId = config.idpEntityId;
+  if (config.ssf !== undefined && config.ssf !== null) {
+    if (typeof config.ssf !== 'object' || Array.isArray(config.ssf)) throw new WsFedError('config', 'ssf must be an object');
+    const cert = ssfText(config.ssf, 'clientCertificate');
+    const key = ssfText(config.ssf, 'clientKey');
+    if (cert !== undefined || key !== undefined) {
+      if (cert === undefined || key === undefined) {
+        throw new WsFedError('config', 'ssf.clientCertificate and ssf.clientKey go together: give both or neither');
+      }
+      const certPem = material(cert, baseDir, 'ssf.clientCertificate');
+      const keyPem = material(key, baseDir, 'ssf.clientKey');
+      const problem = clientIdentityProblem(certPem, keyPem);
+      if (problem) throw new WsFedError('config', `ssf.clientCertificate and ssf.clientKey are not a TLS client identity: ${problem}`);
+      out.ssfClientCertificate = certPem;
+      out.ssfClientKey = keyPem;
+    }
+  }
+  if (config.pep !== undefined && config.pep !== null) {
+    if (typeof config.pep !== 'object' || Array.isArray(config.pep)) throw new WsFedError('config', 'pep must be an object');
+    const section: Record<string, unknown> = { ...config.pep };
+    if (typeof section.assertionKey === 'string') section.assertionKey = assertionKeyPath(section.assertionKey, baseDir);
+    out.pep = section;
+  }
   return out;
+}
+
+function ssfText(ssf: Record<string, unknown>, name: string): string | undefined {
+  if (!Object.hasOwn(ssf, name) || ssf[name] === undefined || ssf[name] === null) return undefined;
+  if (typeof ssf[name] !== 'string' || !(ssf[name] as string).trim()) {
+    throw new WsFedError('config', `ssf.${name} must be a PEM or a file path`);
+  }
+  return (ssf[name] as string).trim();
+}
+
+/** `file:` dropped; a relative path is taken from the configuration's directory. The PEP reads the file. */
+function assertionKeyPath(key: string, baseDir: string): string {
+  const path = key.startsWith('file:') ? key.slice('file:'.length) : key;
+  if (!path || path.includes('-----BEGIN ') || isAbsolute(path)) return path;
+  return resolve(baseDir, path);
+}
+
+/**
+ * Why `cert` (a PEM chain, leaf first) and `key` cannot be a TLS client identity, or undefined when
+ * they can. The same check the first connection would make, at configuration time.
+ */
+function clientIdentityProblem(cert: string, key: string): string | undefined {
+  const blocks = cert.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
+  if (!blocks?.length) return 'the certificate holds no CERTIFICATE block';
+  try {
+    const privateKey = createPrivateKey(key);
+    const leaf = new X509Certificate(blocks[0]!);
+    if (!leaf.checkPrivateKey(privateKey)) return 'the private key does not match the certificate';
+    return undefined;
+  } catch (err) {
+    const message = (err as Error).message;
+    return message?.trim() ? message : 'the client key cannot be read';
+  }
 }
 
 /** Reads a configuration file (JSON). Paths in it are relative to the file. `overrides` win over the file. */

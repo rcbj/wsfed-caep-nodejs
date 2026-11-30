@@ -15,8 +15,18 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
 header, main, footer { max-width: 52rem; margin: 0 auto; padding: 1rem; }
-header { border-bottom: 1px solid var(--line); }
-header a { color: var(--fg); font-weight: 600; text-decoration: none; }
+header { border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
+header > a { color: var(--fg); font-weight: 600; text-decoration: none; }
+.site-nav { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+.site-nav a { color: var(--fg); text-decoration: none; }
+.site-nav a:hover { color: var(--accent); }
+.acct-menu { float: right; position: relative; }
+.acct-menu > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 0.4rem; }
+.acct-menu > summary::-webkit-details-marker { display: none; }
+.acct-menu .avatar { width: 1.6rem; height: 1.6rem; border-radius: 50%; background: var(--accent); color: var(--bg); display: inline-flex; align-items: center; justify-content: center; font-size: 0.8rem; font-weight: 600; }
+.acct-menu .menu { position: absolute; right: 0; z-index: 2; min-width: 16rem; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 0.5rem; }
+.acct-menu .menu-row { display: block; width: 100%; text-align: left; background: transparent; color: var(--fg); border: 0; padding: 0.4rem 0.2rem; }
+.acct-menu form { margin: 0; }
 footer { color: var(--muted); font-size: 0.875rem; border-top: 1px solid var(--line); margin-top: 2rem; }
 a { color: var(--accent); }
 h1 { font-size: 1.6rem; }

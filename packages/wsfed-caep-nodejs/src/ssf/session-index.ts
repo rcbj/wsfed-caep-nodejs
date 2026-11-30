@@ -33,6 +33,10 @@ export interface SessionIndex {
   byPerson(person: string): string[] | Promise<string[]>;
   byEmail(email: string): string[] | Promise<string[]>;
   byIdpSession(idpSession: string): string[] | Promise<string[]>;
+  /** Tracked, not expired. The receiver's `isTracked` and `decideSession` read this. */
+  has(localId: string): boolean | Promise<boolean>;
+  /** Removes the session and returns it, or undefined when it was not tracked or had expired. */
+  take(localId: string): TrackedSession | undefined | Promise<TrackedSession | undefined>;
 }
 
 /** One process's memory, bounded: expired sessions go first, then the oldest. */
@@ -55,6 +59,23 @@ export class MemorySessionIndex implements SessionIndex {
 
   remove(localId: string): void {
     this.#sessions.delete(localId);
+  }
+
+  has(localId: string): boolean {
+    const session = this.#sessions.get(localId);
+    if (!session) return false;
+    if (session.expiresAt && session.expiresAt.getTime() <= Date.now()) {
+      this.#sessions.delete(localId);
+      return false;
+    }
+    return true;
+  }
+
+  take(localId: string): TrackedSession | undefined {
+    const session = this.#sessions.get(localId);
+    this.#sessions.delete(localId);
+    if (!session || (session.expiresAt && session.expiresAt.getTime() <= Date.now())) return undefined;
+    return session;
   }
 
   #find(match: (s: TrackedSession) => boolean): string[] {
