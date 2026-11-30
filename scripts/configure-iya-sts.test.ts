@@ -32,7 +32,7 @@ describe('configure-iya-sts', () => {
     const create = plan[0]!;
     assert.match(create.path, /\/admin-api\/applications\/create$/);
     assert.deepEqual(create.body, {
-      identifier: 'http://localhost:3000/', name: 'wsfed-caep-nodejs demo', protocols: ['wsfed'],
+      identifier: 'http://localhost:3000/', name: 'wsfed-caep demo', protocols: ['wsfed'],
       fields: { wsfedRealm: ['http://localhost:3000/'], wsfedReplyUrl: ['http://localhost:3000/wsfed'] },
     });
     assert.deepEqual(plan[1]!.body, { application: 'http://localhost:3000/', attribute: 'wsfedReplyUrl', value: 'http://localhost:3000/wsfed' });

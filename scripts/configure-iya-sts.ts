@@ -303,7 +303,7 @@ export function planFor(files: DemoFiles, base: string, testUser: string) {
     {
       method: 'POST', path: `${base}/admin-api/applications/create`, why: `register the relying party ${files.realm}`,
       body: {
-        identifier: files.realm, name: 'wsfed-caep-nodejs demo', protocols: ['wsfed'],
+        identifier: files.realm, name: 'wsfed-caep demo', protocols: ['wsfed'],
         fields: { wsfedRealm: [files.realm], wsfedReplyUrl: [files.replyUrl] },
       },
     },
