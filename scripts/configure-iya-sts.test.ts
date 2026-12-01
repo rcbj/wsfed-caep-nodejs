@@ -137,6 +137,9 @@ describe('configure-iya-sts', () => {
     const explicit = endpointsFor('http://localhost:3000/', 'http://localhost:3000/wsfed', { publicUrl: 'http://app.test:9', publicUrlGiven: true, port: 3001 });
     assert.equal(explicit.realm, 'http://app.test:9/');
     assert.equal(explicit.replyUrl, 'http://app.test:9/wsfed');
+    const plain = endpointsFor('wsfed-caep-nodejs-demo', 'http://localhost:3000/wsfed', { publicUrl: 'http://app.test:9', publicUrlGiven: true, port: 3001 });
+    assert.equal(plain.realm, 'wsfed-caep-nodejs-demo');
+    assert.equal(plain.replyUrl, 'http://app.test:9/wsfed');
     assert.equal(demoPort('3000', '3001'), 3001);
     assert.equal(demoPort('3001', ''), 3001);
     assert.equal(demoPort('3002', 'nope'), 3002);

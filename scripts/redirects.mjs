@@ -32,7 +32,12 @@ export function endpointsFor(realm, replyUrl, options) {
   if (options.publicUrlGiven && options.publicUrl) {
     const base = new URL(options.publicUrl.endsWith('/') ? options.publicUrl : `${options.publicUrl}/`);
     const move = (value) => {
-      const next = new URL(value);
+      let next;
+      try {
+        next = new URL(value);
+      } catch {
+        return value;
+      }
       next.protocol = base.protocol;
       next.hostname = base.hostname;
       next.port = base.port;

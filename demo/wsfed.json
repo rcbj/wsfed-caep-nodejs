@@ -1,5 +1,5 @@
 {
-  "realm": "http://localhost:3000/",
+  "realm": "wsfed-caep-nodejs-demo",
   "replyUrl": "http://localhost:3000/wsfed",
   "privateKey": "generated/rp.key",
   "certificate": "generated/rp.crt",
