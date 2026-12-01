@@ -24,7 +24,7 @@ COPY packages/wsfed-caep-nodejs packages/wsfed-caep-nodejs
 COPY scripts scripts
 # demo/server.ts is read by one test (its catch-all shows no error message) and run by another
 # (scripts/demo-concurrency.test.ts starts it against the stub identity provider), which needs its pages.
-COPY demo/wsfed.json demo/access.ts demo/server.ts demo/
+COPY demo/wsfed.json demo/access.ts demo/server.ts demo/sections.ts demo/
 COPY demo/public demo/public
 RUN node scripts/ensure-iya-pep.mjs && npm test
 

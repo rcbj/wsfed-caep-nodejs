@@ -11,7 +11,7 @@
 // two tabs can show two people at once and an account that ends never makes another tab show someone else.
 //
 //   GET  /                to the first account's page, or the sign-in buttons when nobody is signed in
-//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events and the stream
+//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events, ?tab=pep policy enforcement
 //   GET  /login           to the identity provider with wa=wsignin1.0, asking for a SAML 2.0 assertion;
 //                         ?add=1 adds another person (wfresh=0); ?account=<a> signs that person in again (wfresh=0)
 //   POST /wsfed           the reply URL: the sign-in response (wa=wsignin1.0, wresult, wctx)
@@ -83,6 +83,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EVENT, RelyingParty, SignalsReceiver, WsFedError, ssfTlsClient, statusMap, trackedFrom, usernameOf, type AccessRequest, type SignalEvent, type WsFedLogin } from 'wsfed-caep-nodejs';
 import { internalErrorPage, pepStatusAnswer, protectedAnswer, siteNav, userMenu } from './access.ts';
+import { chosenTab, policyPanel, tabs, type Tab } from './sections.ts';
 import { onPort } from '../scripts/redirects.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -471,14 +472,6 @@ ${body}
 `;
 }
 
-type Tab = 'identity' | 'events';
-
-function tabs(base: string, active: Tab, count = 0): string {
-  const tab = (id: Tab, label: string) =>
-    `<a class="page-tab" role="tab" href="${base}/?tab=${id}" aria-selected="${id === active}"${id === active ? ' aria-current="page"' : ''}>${label}</a>`;
-  return `<nav class="page-tabs" role="tablist" aria-label="Sections">${tab('identity', 'Identity')}${tab('events', `CAEP &amp; RISC events <span class="count" id="signal-count">${count || ''}</span>`)}</nav>`;
-}
-
 function member(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'object') {
@@ -543,6 +536,17 @@ ${accounts.length > 1 ? '<form method="post" action="/logout" class="inline"><bu
 </nav>`;
 }
 
+/** The same map GET /live-status and GET /pep-status report, or nothing when no PEP is configured. */
+function pepForPage(rp: RelyingParty | undefined): unknown {
+  if (!rp) return undefined;
+  try {
+    return statusMap(rp.pep());
+  } catch (err) {
+    console.warn(`pep status: ${err instanceof Error ? err.message : String(err)}`);
+    return { error: 'status could not be read' };
+  }
+}
+
 function home(session: Session | undefined, rp: RelyingParty | undefined, problem?: string, tab: Tab = 'identity', notice?: string,
   accounts: Array<{ session: Session }> = [], gone?: string): string {
   if (session) {
@@ -562,13 +566,14 @@ function home(session: Session | undefined, rp: RelyingParty | undefined, proble
 <h2>Claims</h2>
 ${rows ? `<table class="facts">${rows}</table>` : '<p>The identity provider released no claims.</p>'}`;
     const count = session.signals.length;
+    const panel = tab === 'events' ? eventsPanel(base, session, notice) : tab === 'pep' ? policyPanel(pepForPage(rp)) : identity;
     return page('Signed in', `${userMenu(l)}<h1>Signed in as ${esc(usernameOf(l))}</h1>
 ${accountBar(accounts, session)}
 ${gone ? `<p class="notice">${esc(gone)}</p>` : ''}
 ${tabs(base, tab, count)}
 <p id="signal-banner" class="problem" hidden></p>
 <p id="signal-toast" class="notice" hidden></p>
-<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
+<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${panel}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
 <script src="/app.js"></script>`, base);
   }
@@ -696,9 +701,9 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     } catch (err) {
       problem = `The relying party is not configured yet: ${(err as Error).message}. Run the setup script (npm run configure-iya-sts).`;
     }
-    const tab = url.searchParams.get('tab') === 'events' ? 'events' : 'identity';
+    const tab = chosenTab(url.searchParams.get('tab'));
     const notice = url.searchParams.get('verify') === 'sent'
-      ? 'Verification event requested; it shows in the log within a few seconds.'
+      ? 'Asked for a verification event; it shows in the log within a few seconds.'
       : url.searchParams.get('verify') === 'failed' ? 'The identity provider refused the verification request; see the demo\'s log.' : undefined;
     const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.'
       : url.searchParams.get('again') ? 'Another sign-in in this browser finished at the same moment, and this one was not kept. Sign in again to add that person.' : undefined;

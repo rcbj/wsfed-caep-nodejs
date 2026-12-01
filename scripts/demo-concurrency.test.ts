@@ -110,6 +110,19 @@ const accountIn = (res: Response) => (res.headers.get('location') ?? '').split('
 const liveStatus = async (b: Browser) => (await (await b.request('/live-status')).json()) as { signedIn: boolean; subject: string | null; receiver: string; events: unknown[] };
 const canOpen = async (b: Browser, account: string) => (await b.request(`/u/${account}/`, { keep: false })).status === 200;
 
+function assertHomeTabs(page: string, account: string, active: 'identity' | 'events' | 'pep'): void {
+  const base = `/u/${account}`;
+  assert.ok(page.includes('<nav class="page-tabs" role="tablist" aria-label="Sections">'), 'tablist');
+  for (const id of ['identity', 'events', 'pep'] as const) {
+    const selected = id === active ? 'true' : 'false';
+    assert.ok(page.includes(`href="${base}/?tab=${id}" aria-selected="${selected}"`), `${id} ${selected}`);
+  }
+  assert.ok(page.includes('>Identity</a>'));
+  assert.ok(page.includes('CAEP &amp; RISC events <span class="count" id="signal-count">'));
+  assert.ok(page.includes('>Policy enforcement</a>'));
+  assert.ok(page.includes(`<div role="tabpanel" id="panel" data-base="${base}" data-tab="${active}"`), 'panel');
+}
+
 async function until(what: string, check: () => Promise<boolean>, ms = 5000): Promise<void> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -166,6 +179,22 @@ describe('concurrency: the demo with many browsers', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('the signed-in home has Identity, events, and policy tabs', async () => {
+    const b = new Browser();
+    const signed = await signIn(b, 'tab-ada');
+    assert.equal(signed.status, 303, log);
+    const home = await (await b.request(`/u/${signed.account}/`, { keep: false })).text();
+    assertHomeTabs(home, signed.account, 'identity');
+    const events = await (await b.request(`/u/${signed.account}/?tab=events`, { keep: false })).text();
+    assertHomeTabs(events, signed.account, 'events');
+    assert.match(events, /<h2>Event log<\/h2>/);
+    assert.doesNotMatch(events, /verification event requested/i);
+    const policy = await (await b.request(`/u/${signed.account}/?tab=pep`, { keep: false })).text();
+    assertHomeTabs(policy, signed.account, 'pep');
+    assert.match(policy, /<h2>Policy enforcement<\/h2>/);
+    assert.match(policy, /No policy enforcement point is configured\./);
+  });
+
   it('concurrency: 12 people in 12 browsers sign in at once, and each sees only their own session', async () => {
     const people = Array.from({ length: 12 }, (_, i) => ({ b: new Browser(), name: `user${i}` }));
     const done = await Promise.all(people.map((p) => signIn(p.b, p.name)));
@@ -218,6 +247,7 @@ describe('concurrency: the demo with many browsers', () => {
         assert.equal(await canOpen(view, kept), true, `round ${round}: the kept account, whichever response came last`);
         assert.equal((await liveStatus(view)).subject, names[keptAt], `round ${round}: only the kept person is signed in here`);
         const page = await (await view.request(`/u/${kept}/`, { keep: false })).text();
+        assertHomeTabs(page, kept, 'identity');
         assert.match(page, new RegExp(`>${names[keptAt]}<`));
         assert.doesNotMatch(page, new RegExp(`>${names[1 - keptAt]}<`), `round ${round}: the other person is not in the account list`);
       }
