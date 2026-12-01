@@ -193,6 +193,8 @@ The PEP's credential is the same in both: the certified key and the `remote-peps
 
 ## The demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, and **Policy enforcement**. On the events tab the button is **Request verification event**. The policy tab is four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point.
+
 `GET /attribute-protected` is `read` on `attribute-protected` / `attr1`. The policy permits it when the person's directory attribute `attr1` is `abc123`. `GET /orders/42` is `read` on order `42` (a permit needs an `acr`); any other method is `write`. Signed out, both are 401 with the heading Sign in, and the PEP is not asked. Otherwise the status is `httpStatus()`: 200 with Allowed (or Order 42) on a Permit, 403 with Not allowed on a Deny, 403 with No decision when the PEP could not decide. The account menu shows `usernameOf`, not the opaque `sub`.
 
 The top bar links Home, Order 42, and Attribute-protected. `GET /live-status` includes `pep` when one is configured. Its `subject` is that username.
