@@ -1,6 +1,6 @@
 # wsfed-caep-nodejs
 
-A **WS-Federation relying party** for server-side Node.js applications: the passive requestor profile of WS-Federation 1.2 (`wsignin1.0`, `wsignout1.0`, `wsignoutcleanup1.0`), with the token a **SAML 2.0 assertion**, validated strictly and decrypted when it is encrypted, and a **CAEP and RISC receiver** that ends the application's sessions when the identity provider says so. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Two runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto) and [`@xmldom/xmldom`](https://github.com/xmldom/xmldom). Everything else is `node:crypto` and `node:https`.
+A **WS-Federation relying party** for server-side Node.js applications: the passive requestor profile of WS-Federation 1.2 (`wsignin1.0`, `wsignout1.0`, `wsignoutcleanup1.0`), with the token a **SAML 2.0 assertion**, validated strictly and decrypted when it is encrypted, and a **CAEP and RISC receiver** that ends the application's sessions when the identity provider says so. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (an optional peer dependency pinned to a commit, needed only for a `pep` section, which is refused without it). Everything else is `node:crypto` and `node:https`.
 
 **Documentation:** <https://rcbj.github.io/wsfed-caep-nodejs/> (guide, Shared Signals handlers, API reference)
 
@@ -58,7 +58,9 @@ const { RelyingParty } = require('wsfed-caep-nodejs');       // CommonJS, Node 2
 | `realm` | required | This relying party's realm: the `wtrealm` it sends, the audience every assertion must name, and its metadata's entityID. |
 | `replyUrl` | required | The reply URL (`wreply`): where the identity provider posts the token, and sends `wsignoutcleanup1.0`. |
 | `idpMetadata` | required | The identity provider's federation metadata: a file path, an `https` URL (plain `http` only to a loopback host), or the XML. Its entityID, passive requestor endpoint, token types and signing certificates are read from it. |
-| `privateKey`, `certificate` | — | An RSA key and its certificate (file paths relative to the configuration file, or the PEM). Encrypted assertions are decrypted with it, the metadata publishes it as the encryption key, and the Shared Signals receiver can present it as a TLS client certificate. WS-Federation itself signs nothing. |
+| `privateKey`, `certificate` | — | An RSA key and its certificate (file paths relative to the configuration file, or the PEM). Encrypted assertions are decrypted with it, the metadata publishes it as the encryption key, and the Shared Signals receiver presents it as a TLS client certificate when `ssf.clientCertificate` is unset. WS-Federation itself signs nothing. |
+| `ssf.clientCertificate`, `ssf.clientKey` | — | The receiver's own TLS identity, both or neither: PEM or a `file:` path. The install script fills them from `issue-tls-client-certificate`. |
+| `pep` | — | The embedded remote PEP. Absent means no PEP. `mode` defaults to `local`. `pdpUrl` defaults to the identity provider's entityID. `application` defaults to the realm. `assertionKey` must not be `privateKey` or the receiver's TLS key. Needs the optional `iya-pep` package; refused without it. `decide` takes `action`, `resourceType`, `resourceId`, and optionally `actionProperties`, `resourceProperties` and `context`, and answers the package's `Decision` (`kind` `Permit`, `Deny` or `Unavailable`). `httpStatus()` is 200 only for a Permit. |
 | `wantAssertionsEncrypted` | `false` | Refuse an assertion that is not encrypted. Needs the key pair. |
 | `requestTokenType` | `true` | Ask for a SAML 2.0 assertion with a `wreq` RequestSecurityToken naming its TokenType. Turn off only for an identity provider that refuses `wreq` and issues SAML 2.0 to this realm by itself. |
 | `idpCa` | — | PEM certificate(s) to trust for TLS to the identity provider (the metadata URL), in addition to node's own store. |
@@ -115,6 +117,18 @@ An `EncryptedAssertion`, or a bare `xenc:EncryptedData` in the `RequestedSecurit
 
 The default is on. `"signals": false` turns CAEP and RISC off. Sign-in is unchanged. The relying party does not start a receiver by itself; the application should not start one when `config.signals === false`. The property is omitted from the resolved configuration when the flag is on, so test `config.signals !== false`. Transmitter metadata is not required when the flag is false. The demo follows that.
 
+`ssfTlsClient(config)` is the receiver's certificate and key: the `ssf.clientCertificate` pair when it is set, otherwise the relying party's own key pair. Pass `pep: rp.pep()` when the configuration has a `pep` section. `addSubjects` defaults to true. When the PEP wants policy events, the receiver adds `{"format":"opaque","id":"<application>"}` at start and never removes it, and it reports the stream (`requested`, `excluded`, `down`, `none`).
+
+```ts
+const decision = await rp.decideSession(receiver, sessionId, login, {
+  action: 'read', resourceType: 'order', resourceId: '42',
+});
+// 200 only for a Permit. A Deny and Unavailable are 403. decideSession does not throw.
+res.writeHead(decision.httpStatus());
+```
+
+[Using the remote PEP](https://rcbj.github.io/wsfed-caep-nodejs/remote-pep.html) is the longer page. The root [README](https://github.com/rcbj/wsfed-caep-nodejs#credentials) lists the credentials.
+
 ```ts
 import { EVENT, RelyingParty, SignalsReceiver } from 'wsfed-caep-nodejs';
 
@@ -147,6 +161,17 @@ await signals.untrack(session.id);
 - **Handlers, one per event type.** `on(EVENT.x, handler)` for any of CAEP's eight and RISC's fourteen types (`EVENT`, `CAEP_EVENTS`, `RISC_EVENTS`), or `'*'` for all. Handlers run after the SET is verified and before it is acknowledged. One that throws is logged, and the SET is still acknowledged. **[Handling CAEP and RISC events](docs/signals.md)** lists every type, its members, its default and a handler for each.
 - **Several processes.** The default `MemorySessionIndex` is one process's memory. Give every process the same `sessionIndex` (a table, Redis), and run the receiver in one of them, so an event ends sessions wherever they were created.
 - **Authentication.** Use `tls.cert`/`tls.key` (mutual TLS), or `headers()` to supply an `authorization` header for a transmitter that wants a token.
+
+## Concurrency and sharing
+
+Make one `RelyingParty` and one `SignalsReceiver` when the application starts, and share them across every request. Node runs them on one thread, but their operations interleave at every `await`, and they are written for that:
+
+- **`RelyingParty`** may serve any number of concurrent sign-ins. `login()` and `handleReply()` keep no per-person state on the object; what belongs to one browser (the request `id`) is the caller's to keep with that browser, and `handleReply()` checks it. Its replay cache records an assertion once, so of any number of concurrent replies carrying one assertion exactly one is accepted. A `ReplayCache` of your own must keep that: `checkAndRecord` is atomic.
+- **`SignalsReceiver`** may be shared by every request: `track()` and `untrack()` from any number of sign-ins and sign-outs at once. Add Subject and Remove Subject for one person run one at a time, each deciding from the session index as it is at its turn, so the stream follows whether the person still has a session here. `start()` is re-entrant (concurrent calls share one start), `stop()` during a start wins, and `stop()` then `start()` while a poll is in flight leaves one poll loop. Sessions tracked before `start()` get their Add Subject when it starts.
+- **`MemorySessionIndex` and `MemoryReplayCache`** are one process's memory, safe under concurrent use within that process. Several processes need one shared index and replay cache (a table, Redis); a `SessionIndex` of your own is called concurrently and must tolerate it.
+- **Per browser, never shared:** the `WsFedLogin` a sign-in resolves to, and the request `id` kept until the browser returns. Keep each in that browser's own session; never in a process-wide "current user".
+
+The tests named `concurrency:` hold these, and the demo's: many people signing in at once in separate browsers, two sign-ins finishing at once in one browser (both kept when it already has an account; one kept and nothing left of the other when it has none), account sets that never join across browsers, one assertion presented many times at once, the stores under concurrent use, a session-revoked event about one person leaving another signed in, and the receiver's start, stop and subject calls.
 
 ## Errors
 

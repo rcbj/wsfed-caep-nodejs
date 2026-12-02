@@ -76,6 +76,9 @@ jobs:
             import { writeFileSync, copyFileSync } from 'node:fs';
             writeFileSync('demo/generated/idp-metadata.xml', idpMetadata());
             copyFileSync('packages/wsfed-caep-nodejs/test/fixtures/idp.crt', 'demo/generated/idp-ca.pem');"
+          # The shipped demo names this pair. Configure issues it; this job reuses the RP key.
+          cp demo/generated/rp.key demo/generated/ssf-client.key
+          cp demo/generated/rp.crt demo/generated/ssf-client.crt
           chmod a+r demo/generated/*
 
       - uses: docker/setup-buildx-action@v4

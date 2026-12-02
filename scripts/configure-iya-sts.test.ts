@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { MULTIPLE_ACCOUNTS, filesOf, metadataFor, ssfCalls, idpMetadataUrl, parseArgs, planFor, realmOf } from './configure-iya-sts.ts';
+import { ATTRIBUTE_PROTECTED, MULTIPLE_ACCOUNTS, OWN_POLICY_IDS, PEP_EVENT, PEP_KEY_IN_SECTION, PEP_NAME, TEST_ATTRIBUTE, TEST_ATTRIBUTE_VALUE, filesOf, metadataFor, ordersPolicy, pepPlan, ssfCalls, idpMetadataUrl, parseArgs, planFor, realmOf } from './configure-iya-sts.ts';
 import { demoPort, endpointsFor, onPort } from './redirects.mjs';
 
 describe('configure-iya-sts', () => {
@@ -38,22 +38,39 @@ describe('configure-iya-sts', () => {
     assert.deepEqual(plan[1]!.body, { application: 'http://localhost:3000/', attribute: 'wsfedReplyUrl', value: 'http://localhost:3000/wsfed' });
     assert.ok(plan.some((c) => c.path === 'https://localhost:8081/wsfed/metadata/http%3A%2F%2Flocalhost%3A3000%2F'));
     assert.deepEqual(plan.find((c) => c.path.endsWith('/admin-api/config/set'))?.body, MULTIPLE_ACCOUNTS);
-    assert.match(plan[plan.length - 1]!.path, /\/users\/create$/);
+    assert.match(plan[plan.length - 1]!.path, /\/users\/set-attribute$/);
+    assert.deepEqual(plan[plan.length - 1]!.body, { user: 'wsfed-demo-user', attribute: TEST_ATTRIBUTE, value: TEST_ATTRIBUTE_VALUE });
+    assert.ok(plan.some((c) => c.path.endsWith('/policies/define-person-attribute')));
+    assert.ok(plan.some((c) => c.path.endsWith('/users/create')));
     assert.equal(planFor(files, 'https://localhost:8081', '').some((c) => c.path.endsWith('/users/create')), false);
+    assert.equal(planFor(files, 'https://localhost:8081', '').some((c) => c.path.endsWith('/users/set-attribute')), false);
   });
 
-  it('with an ssf block, gives the application Shared Signals access by its own certificate', () => {
+  it('with an ssf block, issues the receiver a TLS client certificate and retires the old pin', () => {
     const withSsf = join(dir, 'wsfed-ssf.json');
     writeFileSync(withSsf, JSON.stringify({ ...JSON.parse(readFileSync(config, 'utf8')), ssf: { transmitter: 'https://localhost:8081' } }));
     const files = filesOf(withSsf);
     assert.equal(files.ssfTransmitter, 'https://localhost:8081');
-    const calls = ssfCalls(files, 'https://localhost:8081', 'PEM');
-    assert.deepEqual(calls.map((c) => c.path.replace('https://localhost:8081/admin-api', '')),
-      ['/applications/add', '/roles/add-member', '/tls/trust/add', '/applications/add-certificate']);
+    assert.equal(files.ssfClientKey, join(dir, 'generated/ssf-client.key'));
+    assert.equal(files.ssfClientCert, join(dir, 'generated/ssf-client.crt'));
+    const calls = ssfCalls(files, 'https://localhost:8081');
+    assert.deepEqual(calls.map((c) => c.path.replace('https://localhost:8081/admin-api', '')), [
+      '/applications/add', '/roles/add-member',
+      `/applications?application=${encodeURIComponent('http://localhost:3000/')}`,
+      '/applications/issue-tls-client-certificate', '/tls/trust/remove', '/applications/remove-certificate',
+    ]);
     assert.deepEqual(calls[0]!.body, { application: 'http://localhost:3000/', attribute: 'oauthAllowedScope', value: 'ssf.manage' });
     assert.deepEqual(calls[1]!.body, { role: 'SSF_MANAGE', kind: 'application', member: 'http://localhost:3000/' });
-    assert.ok(planFor(files, 'https://localhost:8081', '').some((c) => c.path.endsWith('/applications/add-certificate')));
-    assert.ok(!planFor(filesOf(config), 'https://localhost:8081', '').some((c) => c.path.endsWith('/applications/add-certificate')), 'no ssf block, no access');
+    assert.deepEqual(calls[3]!.body, { application: 'http://localhost:3000/', password: '<one-time, generated>', keyAlg: 'ec-p256', label: 'wsfed demo SSF receiver' });
+    assert.ok(planFor(files, 'https://localhost:8081', '').some((c) => c.path.endsWith('/applications/issue-tls-client-certificate')));
+    assert.equal(planFor(filesOf(config), 'https://localhost:8081', '').some((c) => c.path.includes('issue-tls-client-certificate')), false, 'no ssf block, no access');
+    const inline = join(dir, 'wsfed-ssf-inline.json');
+    writeFileSync(inline, JSON.stringify({
+      ...JSON.parse(readFileSync(config, 'utf8')),
+      ssf: { transmitter: 'https://localhost:8081', clientKey: 'env:SSF_KEY', clientCertificate: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----' },
+    }));
+    assert.equal(filesOf(inline).ssfClientKey, null);
+    assert.equal(filesOf(inline).ssfClientCert, null);
   });
 
   it('with signals false, does not register Shared Signals roles even when ssf is set', () => {
@@ -68,12 +85,12 @@ describe('configure-iya-sts', () => {
     assert.equal(files.ssfTransmitter, 'https://localhost:8081');
     assert.equal(files.realm, 'http://localhost:3000/');
     assert.equal(files.replyUrl, 'http://localhost:3000/wsfed');
-    assert.equal(planFor(files, 'https://localhost:8081', '').some((c) => c.path.endsWith('/applications/add-certificate')), false);
+    assert.equal(planFor(files, 'https://localhost:8081', '').some((c) => c.path.includes('issue-tls-client-certificate')), false);
     assert.equal(planFor(files, 'https://localhost:8081', '').some((c) => c.path.endsWith('/roles/add-member')), false);
     const on = join(dir, 'wsfed-signals-on.json');
     writeFileSync(on, JSON.stringify({ ...JSON.parse(readFileSync(config, 'utf8')), signals: true, ssf: { transmitter: 'https://localhost:8081' } }));
     assert.equal(Object.hasOwn(filesOf(on), 'signals'), false);
-    assert.ok(planFor(filesOf(on), 'https://localhost:8081', '').some((c) => c.path.endsWith('/applications/add-certificate')));
+    assert.ok(planFor(filesOf(on), 'https://localhost:8081', '').some((c) => c.path.includes('issue-tls-client-certificate')));
     const bad = join(dir, 'wsfed-signals-bad.json');
     writeFileSync(bad, JSON.stringify({ ...JSON.parse(readFileSync(config, 'utf8')), signals: 'no' }));
     assert.throws(() => filesOf(bad), /signals must be true or false/);
@@ -94,6 +111,14 @@ describe('configure-iya-sts', () => {
     assert.equal(parseArgs([], { PUBLIC_URL: 'http://demo.test' }).publicUrlGiven, true);
     assert.equal(a.testUser, '');
     assert.equal(a.dryRun, true);
+    assert.equal(a.pep, '');
+    const local = parseArgs(['--pep', '--dry-run'], {});
+    assert.equal(local.pep, 'local');
+    assert.equal(local.pepName, PEP_NAME);
+    assert.equal(parseArgs(['--pep', 'central'], {}).pep, 'central');
+    assert.equal(parseArgs(['--pep', 'local', '--pep-name', 'pep-other'], {}).pepName, 'pep-other');
+    assert.throws(() => parseArgs(['--pep', 'remote'], {}), /central or local/);
+    assert.throws(() => parseArgs(['--pep-name', ''], {}), /pep-name/);
     assert.throws(() => parseArgs(['--idp', 'http://idp.test'], {}), /https/);
     assert.throws(() => parseArgs(['--public-url', ''], {}), /public-url/);
     assert.throws(() => parseArgs(['--bogus'], {}), /Unknown argument/);
@@ -112,6 +137,9 @@ describe('configure-iya-sts', () => {
     const explicit = endpointsFor('http://localhost:3000/', 'http://localhost:3000/wsfed', { publicUrl: 'http://app.test:9', publicUrlGiven: true, port: 3001 });
     assert.equal(explicit.realm, 'http://app.test:9/');
     assert.equal(explicit.replyUrl, 'http://app.test:9/wsfed');
+    const plain = endpointsFor('wsfed-caep-nodejs-demo', 'http://localhost:3000/wsfed', { publicUrl: 'http://app.test:9', publicUrlGiven: true, port: 3001 });
+    assert.equal(plain.realm, 'wsfed-caep-nodejs-demo');
+    assert.equal(plain.replyUrl, 'http://app.test:9/wsfed');
     assert.equal(demoPort('3000', '3001'), 3001);
     assert.equal(demoPort('3001', ''), 3001);
     assert.equal(demoPort('3002', 'nope'), 3002);
@@ -141,5 +169,26 @@ describe('configure-iya-sts', () => {
     assert.match(xml, /<wsa:Address>http:\/\/localhost:3001\/wsfed<\/wsa:Address>/);
     assert.doesNotMatch(xml, /localhost:3000/);
     assert.equal(JSON.parse(readFileSync(metaConfig, 'utf8')).realm, 'http://localhost:3000/');
+  });
+
+  it('plans the embedded PEP and the demo policy without making a key', () => {
+    const files = filesOf(config);
+    const lines = pepPlan(files, 'https://localhost:8081', PEP_NAME, 'local');
+    assert.ok(lines.some((line) => line.includes('/users/create') && line.includes(PEP_NAME)));
+    assert.ok(lines.some((line) => line.includes('/xacml/issue-pep-credential')));
+    assert.ok(lines.some((line) => line.includes('/xacml/authzen/set-attribute') && line.includes('subject.acr')));
+    assert.ok(lines.some((line) => line.includes(PEP_EVENT)));
+    assert.ok(lines.some((line) => line.includes(PEP_KEY_IN_SECTION) && line.includes('"mode": "local"')));
+    assert.equal(lines.some((line) => line.includes('BEGIN')), false);
+    const alfa = ordersPolicy();
+    assert.match(alfa, new RegExp(TEST_ATTRIBUTE_VALUE));
+    assert.match(alfa, /urn:example:acr/);
+    assert.match(alfa, /urn:example:wsfeddemo-orders/);
+    assert.match(alfa, new RegExp(ATTRIBUTE_PROTECTED));
+    assert.ok(OWN_POLICY_IDS.includes('urn:example:wsfeddemo-orders'));
+    const locked = ordersPolicy('wsfeddemolocked', 'deny');
+    assert.match(locked, /deny/);
+    assert.doesNotMatch(locked, /integerGreaterThan/);
+    assert.match(locked, /urn:example:wsfeddemolocked-orders/);
   });
 });

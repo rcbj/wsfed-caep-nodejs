@@ -11,7 +11,7 @@
 // two tabs can show two people at once and an account that ends never makes another tab show someone else.
 //
 //   GET  /                to the first account's page, or the sign-in buttons when nobody is signed in
-//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events and the stream
+//   GET  /u/<a>/          that account's page; ?tab=events shows its CAEP and RISC events, ?tab=pep policy enforcement
 //   GET  /login           to the identity provider with wa=wsignin1.0, asking for a SAML 2.0 assertion;
 //                         ?add=1 adds another person (wfresh=0); ?account=<a> signs that person in again (wfresh=0)
 //   POST /wsfed           the reply URL: the sign-in response (wa=wsignin1.0, wresult, wctx)
@@ -26,23 +26,53 @@
 //   POST /u/<a>/logout    signs that account out of this application; the others stay
 //   POST /logout          signs every account in this browser out of this application; ?idp=1 then signs
 //                         out at the identity provider too (wa=wsignout1.0)
-//   GET  /live-status     signedIn, subject, receiver, and events of type and jti. No tokens.
+//   GET  /u/<a>/attribute-protected   the PEP, for THAT account: read on attribute-protected/attr1.
+//                         401 when it is not signed in here, else httpStatus()
+//   GET  /u/<a>/orders/<id>  read on that order, for that account; any other method is write. No extra slash.
+//   GET  /attribute-protected, /orders/<id>   the same, when this browser holds exactly one account; with
+//                         several, a page linking each account's own URL (the PEP is not asked for anyone)
+//   GET  /pep-status      the embedded PEP's status, or {"configured":false}. No secret. 401 signed out.
+//   GET  /live-status     signedIn, subject (the username, not the opaque sub), receiver, events, and pep.
 //   GET  /healthz         for the container's health check
 //
 // SHARED SIGNALS: with an `ssf` block, and `signals` not false, the demo is also a CAEP and RISC receiver
 // (the library's SignalsReceiver): one poll stream at the identity provider, authenticated by mutual TLS
-// with the relying party's own key pair. `"signals": false` turns that off. The receiver is not started,
+// with the receiver's own TLS identity (`ssf.clientCertificate` and `ssf.clientKey`), or the relying
+// party's key pair when those are absent. `"signals": false` turns that off. The receiver is not started,
 // and transmitter metadata is not required, even when `ssf` is present. Sign-in is unchanged. The default
 // is on. An event that revokes a session, or disables, purges or compromises an account, ENDS the matching
 // local sessions here, and their open tabs are told at once. iya-sts main sets the assertion SessionIndex
 // to the assertion id. A CAEP session-revoked subject names the sign-on session, so the index finds nobody
-// and onEndSessions is not asked to drop the login. This demo ends its one session from the event handler,
-// as wsfed-caep-java does in Demo.java.
+// and onEndSessions is not asked to drop the login. This demo then ends the sessions of the event's PERSON
+// (its subject, else its email) from the event handler, and nobody else's: an event that names nobody
+// signed in here ends nothing. A `pep` section is the embedded PEP. The demo passes it to the receiver and
+// decides /u/<a>/attribute-protected and /u/<a>/orders/<id> with decideSession, for that account.
 //
-// Three cookies. `wsfed_pending` holds the outstanding sign-in ids (the `id` in each wctx), HMAC-signed,
-// scoped to the reply URL, and SameSite=None: the identity provider posts the sign-in response from a
-// CROSS-SITE page, and a Lax cookie is not sent on that POST. `aset` is the account set, SameSite=Lax, set
-// after the reply URL. `wsfed_cleanup` names the account set too, sealed, scoped to the reply URL and
+// SEVERAL USERS AT ONCE. Every request is served concurrently by Node's event loop. Nothing per person is
+// kept in a process-wide "current" variable: each person's sign-in, events and tabs hang off their own
+// session, found from their browser's cookie. The account-set bookkeeping of a sign-in is done without an
+// await between reading the set and writing it, so two sign-ins finishing at once cannot lose an account.
+//
+// ACCOUNT SETS AND SIGN-IN. /login gives the browser's live account set a fresh id before it sends the
+// browser away, so an `aset` cookie planted earlier no longer reaches the set the person signs in to,
+// and records that id in the sealed `wsfed_pending` cookie. The reply merges into that recorded set only
+// while it is live; it never renames it, so two tabs of one browser finishing at once both land in it,
+// and it clears only its own request id. A reply that carries a live set cookie (`aset` on a same-site
+// POST, or `wsfed_cleanup`) naming another set is refused, neither merged into it nor replacing it. No
+// set id ever leads to another one.
+//
+// A browser with no set yet that finishes two sign-ins at the same moment keeps one of them. The first
+// reply to place its person creates the set and claims the browser's other outstanding request ids; a
+// reply whose pending cookie names a claimed id while that set is live is from the same browser, found
+// no set because the first response has not reached it yet, and creates no session: nothing is tracked,
+// and the tab is told to sign in again. The claim is by request id, which only that browser's sealed
+// cookie carries, so it can never place or drop a sign-in in another browser.
+//
+// Three cookies. `wsfed_pending` holds the outstanding sign-in ids (the `id` in each wctx) and the set
+// they were started from, HMAC-signed, path / (so /login sees the ids of tabs already signing in), and
+// SameSite=None: the identity provider posts the sign-in response from a CROSS-SITE page, and a Lax
+// cookie is not sent on that POST. `aset` is the account set, SameSite=Lax, set by /login and the reply
+// URL. `wsfed_cleanup` names the account set too, sealed, scoped to the reply URL and
 // SameSite=None, because the identity provider's wsignoutcleanup1.0 arrives as a cross-site IMAGE load,
 // which carries no Lax cookie either.
 
@@ -50,8 +80,10 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { EVENT, RelyingParty, SignalsReceiver, WsFedError, type SignalEvent, type WsFedLogin } from 'wsfed-caep-nodejs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { EVENT, RelyingParty, SignalsReceiver, WsFedError, ssfTlsClient, statusMap, trackedFrom, usernameOf, type AccessRequest, type SignalEvent, type WsFedLogin } from 'wsfed-caep-nodejs';
+import { internalErrorPage, pepStatusAnswer, protectedAnswer, siteNav, userMenu } from './access.ts';
+import { chosenTab, policyPanel, tabs, type Tab } from './sections.ts';
 import { onPort } from '../scripts/redirects.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -65,7 +97,10 @@ const STYLES = readFileSync(resolve(here, 'public/styles.css'));
 const APP_JS = readFileSync(resolve(here, 'public/app.js'));
 const FILE = (() => {
   try {
-    return JSON.parse(readFileSync(CONFIG, 'utf8')) as { realm?: string; replyUrl?: string; signals?: boolean; ssf?: { transmitter?: string; pollIntervalMs?: number } };
+    return JSON.parse(readFileSync(CONFIG, 'utf8')) as {
+      realm?: string; replyUrl?: string; signals?: boolean;
+      ssf?: { transmitter?: string; pollIntervalMs?: number; addSubjects?: boolean };
+    };
   } catch (err) {
     console.warn(`cannot read ${CONFIG}: ${(err as Error).message}`);
     return {};
@@ -133,6 +168,50 @@ const sessions = new Map<string, Session>();
 // Account sets: the browser's `aset` cookie names one; it lists the sessions of the people signed in there.
 const accountSets = new Map<string, string[]>();
 
+/**
+ * Request ids of a browser whose first account set a reply created, each with that set: the creating
+ * reply's own id and every other id its pending cookie named. A reply with no live set whose pending
+ * cookie names one of these while that set is still live is a second sign-in from the same browser that
+ * finished at the same moment, and is not placed. Nothing here is ever used to reach a set. Each id is
+ * random and carried only by that browser's sealed cookie. Capped by count.
+ */
+const claimedRequests = new Map<string, string>();
+
+function claim(ids: readonly string[], setId: string): void {
+  for (const id of ids) {
+    claimedRequests.delete(id);
+    claimedRequests.set(id, setId);
+  }
+  while (claimedRequests.size > MAX_SESSIONS) claimedRequests.delete(claimedRequests.keys().next().value!);
+}
+
+/** Whether another sign-in from this browser already created its first account set, still live. */
+function siblingPlaced(ids: readonly string[]): boolean {
+  return ids.some((id) => {
+    const setId = claimedRequests.get(id);
+    return setId !== undefined && accountSets.has(setId);
+  });
+}
+
+/** Moves a live account set to a fresh id; the old id stops working at once. */
+function renewSet(held: string): string {
+  const setId = randomBytes(32).toString('base64url');
+  const members = accountSets.get(held) ?? [];
+  accountSets.set(setId, members);
+  accountSets.delete(held);
+  for (const x of members) {
+    const s = sessions.get(x);
+    if (s) s.setId = setId;
+  }
+  return setId;
+}
+
+/** How long the cookies naming a set may last: as long as its longest session. */
+function setMaxAge(setId: string): number {
+  const longest = Math.max(...(accountSets.get(setId) ?? []).map((x) => sessions.get(x)?.expires ?? 0));
+  return Math.max(0, Math.floor((longest - Date.now()) / 1000));
+}
+
 /** Ends a local session wherever it was: the session, its place in its account set, its tabs. */
 function endSession(sid: string): void {
   const s = sessions.get(sid);
@@ -179,17 +258,37 @@ function logFor(sid: string, entry: LoggedEvent): void {
 // THE RECEIVER, started once the service provider is loaded. Its state is shown on the home page.
 let receiver: SignalsReceiver | undefined;
 let receiverState = FILE.signals === false ? 'signals are off' : SSF ? 'starting' : 'not configured (no ssf block in the configuration file)';
+/** What the events tab says the receiver presents. The realm-issued certificate replaces the RP's own. */
+let receiverTls = 'this service provider\'s own certificate';
 /** Accepted events for GET /live-status: type and jti only. No tokens. */
+/** The newest LIVE_EVENTS, oldest first. Bounded, as every process-wide list here is. */
+const LIVE_EVENTS = 100;
 const liveEvents: Array<{ type: string; jti: string }> = [];
+
+/**
+ * The local sessions of the person a session-revoked event names, by subject, else by email. Never
+ * anyone else's: an event about a person who is not signed in here names nothing.
+ */
+export function sessionsOfPerson(event: Pick<SignalEvent, 'subject'>, all: Iterable<[string, { login: WsFedLogin }]>): string[] {
+  const { person, email } = event.subject;
+  if (!person && !email) return [];
+  const out: string[] = [];
+  for (const [sid, s] of all) {
+    const tracked = trackedFrom(sid, s.login);
+    if (person ? tracked.person === person : !!tracked.email && tracked.email.toLowerCase() === email!.toLowerCase()) out.push(sid);
+  }
+  return out;
+}
 
 async function remember(event: SignalEvent): Promise<void> {
   liveEvents.push({ type: event.type, jti: event.jti ?? '' });
+  if (liveEvents.length > LIVE_EVENTS) liveEvents.splice(0, liveEvents.length - LIVE_EVENTS);
   // iya-sts main sets the WS-Federation assertion SessionIndex to the assertion id.
   // The CAEP session-revoked subject names the sign-on session, so the index finds
-  // nobody and onEndSessions is not asked to drop this login. This demo ends its
-  // one session here, as wsfed-caep-java does in Demo.java.
+  // nobody and onEndSessions is not asked to drop this login. This demo then ends
+  // the sessions of the PERSON the event names, and only theirs.
   if (event.type !== EVENT.sessionRevoked || event.sessions.length > 0) return;
-  const ids = [...sessions.keys()];
+  const ids = sessionsOfPerson(event, sessions);
   for (const sid of ids) {
     endSession(sid);
     tell(sid, 'signed-out', {
@@ -198,7 +297,7 @@ async function remember(event: SignalEvent): Promise<void> {
     });
     await receiver?.untrack(sid);
   }
-  if (ids.length) console.log(`ssf: session-revoked matched no session index; ended ${ids.length} local session(s)`);
+  console.log(`ssf: session-revoked matched no IdP session; ended ${ids.length} local session(s) of the person it names`);
 }
 
 function startReceiver(rp: RelyingParty): void {
@@ -208,18 +307,24 @@ function startReceiver(rp: RelyingParty): void {
     return;
   }
   if (!SSF || receiver) return;
+  const identity = ssfTlsClient(rp.config);
+  if (!identity) {
+    receiverState = 'not running: no TLS client identity (ssf.clientCertificate and ssf.clientKey, or the relying party\'s key pair)';
+    return;
+  }
+  if (rp.config.ssfClientCertificate) receiverTls = 'the certificate the realm issued this application';
   const r = new SignalsReceiver({
     transmitter: SSF.transmitter!,
-    // Mutual TLS with the relying party's own key pair: no secret, nothing to rotate but the key.
+    // Mutual TLS. The realm-issued pair when the configuration names one, else the relying party's.
     tls: {
       ...(rp.config.idpCa ? { ca: rp.config.idpCa } : {}),
-      ...(rp.config.certificate && rp.config.privateKey ? {
-        cert: rp.config.certificate.toString(),
-        key: rp.config.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string,
-      } : {}),
+      cert: identity.cert,
+      key: identity.key,
     },
     description: `wsfed-caep-nodejs demo (${rp.config.realm})`,
     ...(SSF.pollIntervalMs ? { pollIntervalMs: SSF.pollIntervalMs } : {}),
+    ...(SSF.addSubjects !== undefined ? { addSubjects: SSF.addSubjects } : {}),
+    ...(rp.pep() ? { pep: rp.pep() } : {}),
     onEndSessions: (ids: string[], event: SignalEvent) => {
       for (const sid of ids) {
         endSession(sid);
@@ -355,24 +460,16 @@ function send(res: ServerResponse, status: number, body: string | Buffer, header
   res.end(body);
 }
 
-function page(title: string, body: string): string {
+function page(title: string, body: string, base?: string): string {
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title><link rel="stylesheet" href="/styles.css"></head>
-<body><header><a href="/">wsfed-caep-nodejs demo</a></header><main>
+<body><header><a href="/">wsfed-caep-nodejs demo</a>${siteNav(base)}</header><main>
 ${body}
 </main><footer>A traditional web application signing in with WS-Federation through <a href="https://www.npmjs.com/package/wsfed-caep-nodejs">wsfed-caep-nodejs</a>.</footer></body>
 </html>
 `;
-}
-
-type Tab = 'identity' | 'events';
-
-function tabs(base: string, active: Tab, count = 0): string {
-  const tab = (id: Tab, label: string) =>
-    `<a class="page-tab" role="tab" href="${base}/?tab=${id}" aria-selected="${id === active}"${id === active ? ' aria-current="page"' : ''}>${label}</a>`;
-  return `<nav class="page-tabs" role="tablist" aria-label="Sections">${tab('identity', 'Identity')}${tab('events', `CAEP &amp; RISC events <span class="count" id="signal-count">${count || ''}</span>`)}</nav>`;
 }
 
 function member(value: unknown): string {
@@ -411,7 +508,7 @@ ${notice ? `<p class="notice">${esc(notice)}</p>` : ''}
 <tr><th>Receiver</th><td>${esc(receiverState)}</td></tr>
 <tr><th>Stream status</th><td id="stream-status">${esc(streamStatus ? `${streamStatus.status} (${streamStatus.at})` : 'enabled')}</td></tr>
 ${stream ? `<tr><th>Stream</th><td>${esc(stream.stream_id)}<br><small>poll delivery (RFC 8936) at ${esc(stream.delivery?.endpoint_url)}</small></td></tr>
-<tr><th>Authentication</th><td>mutual TLS with this service provider's own certificate</td></tr>
+<tr><th>Authentication</th><td>mutual TLS with ${esc(receiverTls)}</td></tr>
 <tr><th>Delivers</th><td>${delivered.map((t) => `<span class="badge ${familyOf(t).toLowerCase()}">${familyOf(t)}</span> ${esc(shortType(t))}`).join('<br>') || '(nothing yet)'}</td></tr>` : ''}
 <tr><th>Ends this session on</th><td>session-revoked, account-disabled, account-purged, credential-compromise, sessions-revoked</td></tr>
 </table>
@@ -429,14 +526,25 @@ ${stream ? `<form method="post" action="${base}/signals/verify" class="inline" i
 /** The browser's accounts: switch between them, add another, sign one or all out. */
 function accountBar(accounts: Array<{ session: Session }>, current: Session): string {
   const items = accounts.map(({ session: a }) => a === current
-    ? `<li aria-current="true"><strong>${esc(a.login.nameId)}</strong></li>`
-    : `<li><a href="/u/${esc(a.account)}/">${esc(a.login.nameId)}</a></li>`).join('');
+    ? `<li aria-current="true"><strong>${esc(usernameOf(a.login))}</strong></li>`
+    : `<li><a href="/u/${esc(a.account)}/">${esc(usernameOf(a.login))}</a></li>`).join('');
   return `<nav class="accounts" aria-label="Accounts in this browser">
 <span class="accounts-label">Signed in here:</span> <ul>${items}</ul>
 <a class="button small" href="/login?add=1">Add another account</a>
 ${accounts.length > 1 ? '<form method="post" action="/logout" class="inline"><button type="submit" class="secondary small">Sign out of all accounts</button></form>' : ''}
 <form method="post" action="/logout?idp=1" class="inline"><button type="submit" class="secondary small">Sign out here and at the identity provider</button></form>
 </nav>`;
+}
+
+/** The same map GET /live-status and GET /pep-status report, or nothing when no PEP is configured. */
+function pepForPage(rp: RelyingParty | undefined): unknown {
+  if (!rp) return undefined;
+  try {
+    return statusMap(rp.pep());
+  } catch (err) {
+    console.warn(`pep status: ${err instanceof Error ? err.message : String(err)}`);
+    return { error: 'status could not be read' };
+  }
 }
 
 function home(session: Session | undefined, rp: RelyingParty | undefined, problem?: string, tab: Tab = 'identity', notice?: string,
@@ -458,22 +566,23 @@ function home(session: Session | undefined, rp: RelyingParty | undefined, proble
 <h2>Claims</h2>
 ${rows ? `<table class="facts">${rows}</table>` : '<p>The identity provider released no claims.</p>'}`;
     const count = session.signals.length;
-    return page('Signed in', `<h1>Signed in as ${esc(l.nameId)}</h1>
+    const panel = tab === 'events' ? eventsPanel(base, session, notice) : tab === 'pep' ? policyPanel(pepForPage(rp)) : identity;
+    return page('Signed in', `${userMenu(l)}<h1>Signed in as ${esc(usernameOf(l))}</h1>
 ${accountBar(accounts, session)}
 ${gone ? `<p class="notice">${esc(gone)}</p>` : ''}
 ${tabs(base, tab, count)}
 <p id="signal-banner" class="problem" hidden></p>
 <p id="signal-toast" class="notice" hidden></p>
-<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${tab === 'events' ? eventsPanel(base, session, notice) : identity}</div>
+<div role="tabpanel" id="panel" data-base="${base}" data-tab="${tab}" data-last-id="${session.signals[0]?.id ?? 0}">${panel}</div>
 <form method="post" action="${base}/logout" class="inline"><button type="submit">Sign out of this account</button></form>
-<script src="/app.js"></script>`);
+<script src="/app.js"></script>`, base);
   }
   return page('Sign in', `<h1>Sign in with WS-Federation</h1>
 ${problem ? `<p class="problem">${esc(problem)}</p>` : ''}
 <p>The passive requestor profile: this application sends the browser to ${esc(rp?.idp.entityId ?? 'the identity provider')} with
 <code>wa=wsignin1.0</code>, asking for a <strong>SAML 2.0 assertion</strong>, and the identity provider posts it back to the reply URL
 inside a WS-Trust RequestSecurityTokenResponse.</p>
-<p class="buttons"><a class="button primary" href="/login">Sign in</a></p>
+<p class="buttons"><a class="button primary" href="/login">Sign in with WS-Federation</a></p>
 <p><a href="/FederationMetadata/2007-06/FederationMetadata.xml">This relying party's federation metadata</a></p>`);
 }
 
@@ -498,9 +607,9 @@ function readBody(req: IncomingMessage): Promise<string> {
 interface Pending {
   ids: string[];
   /**
-   * The browser's account set when the sign-in began. The reply URL cannot read the `aset` cookie itself:
-   * the sign-in response is a CROSS-SITE POST, on which a SameSite=Lax cookie is not sent. This cookie is
-   * SameSite=None, scoped to the reply URL, and sealed, so it carries the set across.
+   * The browser's account set when the sign-in began, under the fresh id /login gave it. The reply URL
+   * cannot read the `aset` cookie itself: the sign-in response is a CROSS-SITE POST, on which a
+   * SameSite=Lax cookie is not sent. This cookie is SameSite=None and sealed, so it carries the set across.
    */
   set?: string;
 }
@@ -514,11 +623,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/healthz') return send(res, 200, 'ok', { 'content-type': 'text/plain' });
   if (url.pathname === '/live-status' && method === 'GET') {
     const who = accountsOf(req)[0]?.session.login;
+    const pep = statusMap((await relyingParty().catch(() => undefined))?.pep());
     const body = {
       signedIn: Boolean(who),
-      subject: who?.nameId ?? null,
+      subject: who ? usernameOf(who) : null,
       receiver: receiverState,
       events: liveEvents.map((event) => ({ type: event.type, jti: event.jti })),
+      ...(pep ? { pep } : {}),
     };
     return send(res, 200, JSON.stringify(body), { 'content-type': 'application/json', 'cache-control': 'no-store' });
   }
@@ -574,7 +685,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (url.pathname === '/' && method === 'GET') {
     const first = accountsOf(req)[0];
     if (first) {
-      res.writeHead(303, { location: `/u/${first.session.account}/${url.searchParams.get('gone') ? '?gone=1' : ''}`, 'cache-control': 'no-store' });
+      const carried = url.searchParams.get('gone') ? '?gone=1' : url.searchParams.get('again') ? '?again=1' : '';
+      res.writeHead(303, { location: `/u/${first.session.account}/${carried}`, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -589,11 +701,12 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     } catch (err) {
       problem = `The relying party is not configured yet: ${(err as Error).message}. Run the setup script (npm run configure-iya-sts).`;
     }
-    const tab = url.searchParams.get('tab') === 'events' ? 'events' : 'identity';
+    const tab = chosenTab(url.searchParams.get('tab'));
     const notice = url.searchParams.get('verify') === 'sent'
-      ? 'Verification event requested; it shows in the log within a few seconds.'
+      ? 'Asked for a verification event; it shows in the log within a few seconds.'
       : url.searchParams.get('verify') === 'failed' ? 'The identity provider refused the verification request; see the demo\'s log.' : undefined;
-    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.' : undefined;
+    const gone = url.searchParams.get('gone') ? 'The account you opened is no longer signed in here.'
+      : url.searchParams.get('again') ? 'Another sign-in in this browser finished at the same moment, and this one was not kept. Sign in again to add that person.' : undefined;
     return send(res, 200, home(session, rp, gone && !session ? gone : problem, tab, notice, accountsOf(req), gone), session ? {
       'content-security-policy': "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     } : {});
@@ -618,8 +731,14 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     // Keep the last few outstanding ids, so two tabs signing in at once both succeed.
     const before = unseal<Pending>(cookies(req).wsfed_pending)?.ids ?? [];
     const setNow = cookies(req).aset;
-    const pending = cookie('wsfed_pending', sealed({ ids: [request.id, ...before].slice(0, 3), ...(setNow && accountSets.has(setNow) ? { set: setNow } : {}) }), { path: replyPath(rp), maxAge: 600, sameSite: 'None' });
-    res.writeHead(302, { location: request.url, 'set-cookie': pending, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+    // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
+    const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
+    const setCookies = [cookie('wsfed_pending', sealed({ ids: [request.id, ...before].slice(0, 3), ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })];
+    if (set) {
+      const maxAge = setMaxAge(set);
+      setCookies.push(cookie('aset', set, { maxAge }), cookie('wsfed_cleanup', sealed({ set }), { path: replyPath(rp), maxAge, sameSite: 'None' }));
+    }
+    res.writeHead(302, { location: request.url, 'set-cookie': setCookies, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
     res.end();
     return;
   }
@@ -643,43 +762,68 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       return send(res, 200, GIF, { 'content-type': 'image/gif', 'set-cookie': cookie('wsfed_cleanup', '', { path: replyPath(rp), maxAge: 0, sameSite: 'None' }) });
     }
     const pending = unseal<Pending>(cookies(req).wsfed_pending);
-    const clearPending = cookie('wsfed_pending', '', { path: replyPath(rp), maxAge: 0, sameSite: 'None' });
+    const clearPending = cookie('wsfed_pending', '', { maxAge: 0, sameSite: 'None' });
     try {
       const login = await rp.handleReply({ method, url: req.url ?? '/', body }, { requestId: pending?.ids });
+      // From here to the set-cookie below there is no await until the account set is written: two
+      // sign-ins finishing at once each see the other's result, never a set the other has replaced.
+      const ids = pending?.ids ?? [];
+      // The other tabs' sign-ins are still outstanding: keep their ids, and drop only this one.
+      const left = ids.filter((id) => id !== login.requestId);
+      const pendingWith = (set: string | undefined) => left.length
+        ? cookie('wsfed_pending', sealed({ ids: left, ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })
+        : clearPending;
+      // The set this sign-in started from, while it is live. Nothing else is merged into.
+      const live = pending?.set && accountSets.has(pending.set) ? pending.set : undefined;
+      if (!live && siblingPlaced(ids)) {
+        // Another sign-in from this browser created its first set a moment ago and this reply did not
+        // see it yet. The browser keeps that one; this person is not signed in here.
+        claimedRequests.delete(login.requestId ?? '');
+        console.log(`sign-in of ${login.nameId} not kept: another sign-in in the same browser finished at the same moment`);
+        res.writeHead(303, { location: '/?again=1', 'set-cookie': pendingWith(pending?.set), 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+      // A set cookie the reply can see (`aset` on a same-site POST; `wsfed_cleanup`, SameSite=None) that
+      // names a live set other than the recorded one: planted, or changed by a sign-in started at the
+      // same moment. It is neither joined nor replaced.
+      const seen = [cookies(req).aset, unseal<{ set: string }>(cookies(req).wsfed_cleanup)?.set];
+      if (seen.some((x) => x && x !== live && accountSets.has(x))) {
+        throw new Error('this browser\'s accounts changed while the sign-in was under way; start it again');
+      }
       if (sessions.size >= MAX_SESSIONS) {
-        for (const [k, s] of sessions) if (s.expires <= Date.now()) sessions.delete(k);
+        for (const [k, s] of sessions) {
+          if (s.expires > Date.now()) continue;
+          endSession(k);
+          void receiver?.untrack(k);
+        }
       }
       if (sessions.size >= MAX_SESSIONS) throw new Error('too many sessions');
       const sid = randomBytes(32).toString('base64url');
       const until = Math.min(Date.now() + SESSION_MS, login.sessionNotOnOrAfter?.getTime() ?? Infinity);
-      // Into this browser's account set. A person already in it is signed in again in their own place
-      // (same account id, so their tabs keep their URL); anyone else is added. The set gets a NEW id at
-      // every sign-in, so a set id seen before a sign-in names nothing after it.
-      const oldSetId = pending?.set ?? cookies(req).aset;
-      const accounts = accountsOfSet(oldSetId);
+      // Into the recorded set, or a new one. A person already in it is signed in again in their own place
+      // (same account id, so their tabs keep their URL); anyone else is added.
+      const setId = live ?? randomBytes(32).toString('base64url');
+      // The browser's first set: its other outstanding requests are claimed, so a reply of theirs that
+      // finishes before this response reaches the browser is not placed in a second set.
+      if (!live) claim(ids, setId);
+      const accounts = accountsOfSet(live);
       const existing = accounts.find((a) => samePerson(a.session.login, login));
       const account = existing?.session.account ?? randomBytes(9).toString('base64url');
+      if (existing) endSession(existing.sid);
+      const order = accounts.map((a) => (a.sid === existing?.sid ? sid : a.sid));
+      if (!existing) order.push(sid);
+      accountSets.set(setId, order);
+      sessions.set(sid, { login, expires: until, signals: [], setId, account });
       if (existing) {
-        endSession(existing.sid);
         await receiver?.untrack(existing.sid);
         tell(existing.sid, 'replaced', {});
       }
-      const setId = randomBytes(32).toString('base64url');
-      const order = accounts.map((a) => (a.sid === existing?.sid ? sid : a.sid));
-      if (!existing) order.push(sid);
-      if (oldSetId) accountSets.delete(oldSetId);
-      accountSets.set(setId, order);
-      for (const x of order) {
-        const s = x === sid ? undefined : sessions.get(x);
-        if (s) s.setId = setId;
-      }
-      sessions.set(sid, { login, expires: until, signals: [], setId, account });
       await receiver?.track(sid, login, new Date(until));
       console.log(`signed in ${login.nameId} (assertion ${login.assertionId}, WS-Trust ${login.trustVersion}); ${order.length} account(s) in this browser`);
-      const longest = Math.max(...order.map((x) => sessions.get(x)?.expires ?? 0));
-      const maxAge = Math.floor((longest - Date.now()) / 1000);
+      const maxAge = setMaxAge(setId);
       res.writeHead(303, { location: `/u/${account}/`, 'set-cookie': [
-        clearPending,
+        pendingWith(setId),
         cookie('aset', setId, { maxAge }),
         cookie('wsfed_cleanup', sealed({ set: setId }), { path: replyPath(rp), maxAge, sameSite: 'None' }),
       ], 'cache-control': 'no-store' });
@@ -749,16 +893,73 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
+  // The protected pages. Under /u/<a>/ they decide for THAT account; at the top level only when the
+  // browser holds exactly one account, since any other choice would decide for someone the tab is not.
+  const path = here ? sub! : scoped ? undefined : url.pathname;
+  if (path === '/attribute-protected') {
+    return enforce(req, res, { action: 'read', resourceType: 'attribute-protected', resourceId: 'attr1' }, here, path);
+  }
+  const order = path ? /^\/orders\/([^/]+)$/.exec(path) : null;
+  if (order?.[1]) {
+    const action = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
+    return enforce(req, res, { action, resourceType: 'order', resourceId: decodeURIComponent(order[1]) }, here, path!);
+  }
+  if ((url.pathname === '/pep-status' || (here && sub === '/pep-status')) && method === 'GET') {
+    const answer = await pepStatusAnswer(
+      accountsOf(req).length > 0,
+      async () => statusMap((await relyingParty().catch(() => undefined))?.pep()),
+    );
+    return send(res, answer.status, answer.body, { 'content-type': answer.contentType, 'cache-control': 'no-store' });
+  }
+
   send(res, 404, page('Not found', '<h1>Not found</h1>'));
 }
 
+/**
+ * 401 when this browser has no signed-in account. Otherwise the PEP's status: 200 only for a Permit,
+ * 403 for a Deny or any failure, a thrown one included (`protectedAnswer`). The account decided is the
+ * one the `/u/<a>/` URL names; at the top level, the browser's only account. With several accounts and
+ * no account in the URL, 300 and a link per account: nobody is decided for by guessing.
+ */
+async function enforce(req: IncomingMessage, res: ServerResponse, access: AccessRequest,
+  scoped: { sid: string; session: Session } | undefined, path: string): Promise<void> {
+  const all = scoped ? [scoped] : accountsOf(req);
+  if (!all.length) return send(res, 401, page('Sign in', '<h1>Sign in</h1><p>Sign in to continue.</p>'));
+  if (all.length > 1) {
+    const links = all.map(({ session: a }) => `<li><a href="/u/${esc(a.account)}${esc(path)}">${esc(usernameOf(a.login))}</a></li>`).join('');
+    return send(res, 300, page('Choose an account', `<h1>Choose an account</h1><p>Several people are signed in here. Open this page as:</p><ul>${links}</ul>`));
+  }
+  const who = all[0]!;
+  const answer = await protectedAnswer(
+    access,
+    async () => (await relyingParty()).decideSession(receiver, who.sid, who.session.login, access),
+    (err) => console.error(`the PEP could not decide ${access.action} on ${access.resourceType}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`),
+  );
+  return send(res, answer.status, page(answer.title, `${userMenu(who.session.login)}${answer.html}`, `/u/${who.session.account}`));
+}
+
 const server = http.createServer((req, res) => {
-  handle(req, res).catch((err: Error) => {
-    console.error(err);
-    if (!res.headersSent) send(res, 500, page('Error', `<h1>Something went wrong</h1><p class="problem">${esc(err.message)}</p><p><a href="/">Home</a></p>`));
+  handle(req, res).catch((err: unknown) => {
+    // A fixed message: the error's own text can carry internals, so it goes to the log only.
+    const answer = internalErrorPage(err, (e) => console.error(e));
+    if (!res.headersSent) send(res, answer.status, page(answer.title, answer.html));
     else res.end();
   });
 });
 
-server.listen(PORT, () => console.log(`wsfed-caep-nodejs demo on port ${PORT}, configuration ${CONFIG}`));
-for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => server.close(() => process.exit(0)));
+function shutdown(): void {
+  receiver?.stop();
+  const pending = rpPromise;
+  const finish = () => server.close(() => process.exit(0));
+  if (!pending) {
+    finish();
+    return;
+  }
+  pending.then((rp) => { void rp.pep()?.stop(); }, () => undefined).finally(finish);
+}
+
+// A test that imports this file must not bind a port. The demo is the process started as this file.
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  server.listen(PORT, () => console.log(`wsfed-caep-nodejs demo on port ${PORT}, configuration ${CONFIG}`));
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, shutdown);
+}
