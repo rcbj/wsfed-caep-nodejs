@@ -7,10 +7,10 @@ title: Development and releases
 ## Tests
 
 ```sh
-npm install
-npm test
-npm run build
+docker build --target test .
 ```
+
+That image runs `npm test`, the TypeScript build, a CommonJS `require()` and an ESM `import` of the build, `node --check` of `examples/node-http.mjs`, and the manifest check.
 
 The library's tests run with `node:test` on the TypeScript sources directly, against a stub WS-Federation identity provider (`packages/wsfed-caep-nodejs/test/stub-idp.ts`) that publishes federation metadata, writes and signs SAML 2.0 assertions with its own key, encrypts them, and wraps them in WS-Trust responses. They cover:
 
@@ -23,7 +23,7 @@ The library's tests run with `node:test` on the TypeScript sources directly, aga
 - **from plain JavaScript**: the example application `examples/node-http.mjs` through a whole sign-in, cleanup and sign-out over HTTP;
 - the setup script's plan, offline.
 
-`npm run build` compiles `src/*.ts` to `dist/*.js` and `dist/*.d.ts` with TypeScript 7, strict. CI then loads the build with `require()` and with `import`.
+`npm run build` compiles `src/*.ts` to `dist/*.js` and `dist/*.d.ts` with TypeScript 7, strict. The test stage then loads the build with `require()` and with `import`.
 
 Node.js 22.18 or later is required for the TypeScript sources to run as they are; the published package is JavaScript and runs on Node 22.12 or later.
 
@@ -31,7 +31,7 @@ Node.js 22.18 or later is required for the TypeScript sources to run as they are
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `tests.yml` | every push and pull request | `npm test`, the build, the build loaded from CommonJS and ESM, the manifests check, then builds the demo image and checks its pages, headers, metadata, `wsignin1.0` and cleanup |
+| `tests.yml` | every push and pull request | `docker build --target test` (the suite, the build, the CommonJS and ESM loads, the manifests check), then builds the demo image and checks its pages, headers, metadata, `wsignin1.0` and cleanup |
 | `npm-publish.yml` | pushes to `main` and `develop` that change the package | tests, stamps the version, packs and publishes to npm with provenance |
 | `pages.yml` | pushes to `main` that change the docs or the source | builds this site and the TypeDoc reference |
 

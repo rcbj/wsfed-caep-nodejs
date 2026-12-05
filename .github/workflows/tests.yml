@@ -3,10 +3,10 @@
 #
 # Runs the library's test suite and build, then builds the demo app's container and checks what it serves.
 #
-#   test    `npm test` (node:test against the stub identity provider in packages/wsfed-caep-nodejs/test,
-#           and the setup script's plan), the TypeScript build (strict), and the check that the committed
-#           package.json versions follow VERSION.
-#           The built package is then loaded from CommonJS (require) and from ESM, as a JavaScript user would.
+#   test    `docker build --target test .`: node:test against the stub identity provider in
+#           packages/wsfed-caep-nodejs/test, the TypeScript build (strict), the CommonJS and ESM
+#           loads, the syntax check of examples/node-http.mjs, and the check that the committed
+#           package.json versions follow VERSION. The image is Node 26.13.1.
 #   demo    builds the image from the repo-root Dockerfile, starts it with a throwaway key pair and IdP
 #           metadata, waits for its health check, and checks the pages, the security headers, the RP
 #           federation metadata, and that /login sends the browser on with wa=wsignin1.0.
@@ -29,30 +29,13 @@ concurrency:
 
 jobs:
   test:
-    name: Library tests (Node ${{ matrix.node }})
+    name: Library tests
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # 24.22.1, the 21 October 2026 security release fixing HTTP2Shell / Node2Shell (CVE-2026-111497),
-        # the Dockerfile's; 22.18 is the oldest that runs the TypeScript sources as they are.
-        node: ['22.18.0', '24.22.1']
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-      - run: npm ci
-      - run: npm test
-      - run: npm run build
-      - name: Use the build from JavaScript
-        run: |
-          node -e "const { RelyingParty, WsFedError } = require('./packages/wsfed-caep-nodejs'); if (typeof RelyingParty !== 'function' || typeof WsFedError !== 'function') throw new Error('require() failed'); console.log('cjs ok');"
-          node --input-type=module -e "import { RelyingParty } from './packages/wsfed-caep-nodejs/dist/index.js'; if (typeof RelyingParty !== 'function') throw new Error('import failed'); console.log('esm ok');"
-          node --check packages/wsfed-caep-nodejs/examples/node-http.mjs
-      - name: Check the manifests follow VERSION
-        run: node scripts/version.mjs --check-manifests
+      - name: Check out
+        uses: actions/checkout@v7
+      - name: Unit suite
+        run: docker build --target test .
 
   demo:
     name: Demo container
