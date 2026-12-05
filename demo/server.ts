@@ -77,7 +77,7 @@
 // which carries no Lax cookie either.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -119,10 +119,51 @@ const SSF = FILE.signals !== false && FILE.ssf?.transmitter ? FILE.ssf : undefin
 // The relying party is built on first use and again after a failure, so the demo starts (and is healthy)
 // before the identity provider is reachable or the setup script has been run.
 let rpPromise: Promise<RelyingParty> | undefined;
+let ssfWaitDeadline: number | undefined;
+
+function waitForSsfClientFiles(): void {
+  let raw: { signals?: unknown; ssf?: { clientKey?: unknown; clientCertificate?: unknown } };
+  try {
+    raw = JSON.parse(readFileSync(CONFIG, 'utf8'));
+  } catch {
+    return;
+  }
+  if (raw.signals === false || !raw.ssf || typeof raw.ssf !== 'object') return;
+  const base = dirname(CONFIG);
+  const paths: string[] = [];
+  for (const member of ['clientKey', 'clientCertificate'] as const) {
+    const value = raw.ssf[member];
+    if (typeof value !== 'string' || !value) continue;
+    const text = value.startsWith('file:') ? value.slice(5) : value;
+    if (!text || text.includes('-----BEGIN') || text.startsWith('env:')) continue;
+    paths.push(text.startsWith('/') ? text : resolve(base, text));
+  }
+  if (paths.length === 0) return;
+  if (ssfWaitDeadline === undefined) {
+    const seconds = Number(process.env.SSF_CLIENT_WAIT_SECONDS ?? '30');
+    const bound = Number.isFinite(seconds) ? Math.max(seconds, 0) : 30;
+    ssfWaitDeadline = Date.now() + bound * 1000;
+  }
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (const path of paths) {
+    for (;;) {
+      try {
+        const st = statSync(path);
+        if (st.isFile() && st.size > 0) break;
+      } catch {
+        // The file is not there yet.
+      }
+      if (Date.now() >= ssfWaitDeadline) return;
+      Atomics.wait(pause, 0, 0, 200);
+    }
+  }
+}
+
 function relyingParty(): Promise<RelyingParty> {
   // A loopback realm and reply URL follow the port this process listens on, the address
   // configure-iya-sts registers. Any other host is left as written. The file is not rewritten.
   // pollIntervalMs is a timer, not an address.
+  if (!rpPromise) waitForSsfClientFiles();
   rpPromise ??= RelyingParty.fromFile(CONFIG, {
     ...(FILE.realm ? { realm: onPort(FILE.realm, PORT) } : {}),
     ...(FILE.replyUrl ? { replyUrl: onPort(FILE.replyUrl, PORT) } : {}),

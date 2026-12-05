@@ -844,6 +844,41 @@ def start_demo(image, demo_name, demo_port, demo_origin, mounts, env=None):
     raise RuntimeError("the demo /healthz did not answer ok")
 
 
+def wait_until_readable(path, label, seconds=None):
+    """Poll until path is a non-empty file. SSF_CLIENT_WAIT_SECONDS overrides the bound; 0 checks once."""
+    if seconds is None:
+        seconds = float(os.environ.get("SSF_CLIENT_WAIT_SECONDS", "30"))
+    target = Path(path)
+    deadline = time.monotonic() + max(float(seconds), 0)
+    while True:
+        try:
+            if target.is_file() and target.stat().st_size > 0:
+                return
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"{label} was not a readable file ({target})")
+        time.sleep(0.2)
+
+
+def wait_for_ssf_client_files(config):
+    """The realm writes the receiver's TLS client certificate after the application exists."""
+    raw = json.loads(Path(config).read_text(encoding="utf-8"))
+    if raw.get("signals") is False:
+        return
+    ssf = raw.get("ssf") if isinstance(raw.get("ssf"), dict) else {}
+    base = Path(config).parent
+    for member in ("clientKey", "clientCertificate"):
+        value = ssf.get(member)
+        if not isinstance(value, str) or not value:
+            continue
+        text = value[5:] if value.startswith("file:") else value
+        if "-----BEGIN" in text or text.startswith("env:"):
+            continue
+        path = Path(text) if Path(text).is_absolute() else (base / text)
+        wait_until_readable(path, f"ssf.{member}")
+
+
 def _mount_if_file(mounts, source, target):
     if source.is_file():
         mounts.append((source, target))
@@ -886,6 +921,7 @@ def provision(work, sts_origin, demo_origin, username, password, secret, image, 
     if leaked != [Path(idp_ca).name]:
         raise RuntimeError(f"the demo image's demo/generated holds {leaked}, not only {Path(idp_ca).name}")
     print(f"the demo image carries {idp_ca} from build time, and nothing else from demo/generated", flush=True)
+    wait_for_ssf_client_files(config)
     raw = json.loads(config.read_text(encoding="utf-8"))
     mounts = []
     for key in ("privateKey", "certificate", "idpMetadata"):

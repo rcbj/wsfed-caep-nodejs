@@ -54,7 +54,7 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { X509Certificate, createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fchmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fchmodSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { umask } from 'node:process';
@@ -756,9 +756,29 @@ export async function setupPep(api: ApiFn, get: (path: string) => Promise<ApiBod
   console.log(`Wrote a ${mode} pep section into ${configPath}.`);
 }
 
+/** Poll until path is a non-empty file. The realm writes the Shared Signals client certificate after the application exists. */
+export function waitUntilReadable(path: string, label: string, seconds = Number(process.env.SSF_CLIENT_WAIT_SECONDS ?? '30')): void {
+  const bound = Number.isFinite(seconds) ? seconds : 30;
+  const deadline = Date.now() + Math.max(bound, 0) * 1000;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      const st = statSync(path);
+      if (st.isFile() && st.size > 0) return;
+    } catch {
+      // The file is not there yet.
+    }
+    if (Date.now() >= deadline) throw new Error(`${label} was not a readable file (${path})`);
+    Atomics.wait(pause, 0, 0, 200);
+  }
+}
+
 export function metadataFor(configPath: string, realm: string, replyUrl: string): string {
   const raw = JSON.parse(readFileSync(configPath, 'utf8')) as WsFedConfig;
   delete raw.idpCa;
+  // The metadata is the protocol key pair only. The SSF client certificate
+  // may not exist yet: the realm issues it later in this run.
+  delete raw.ssf;
   raw.realm = realm;
   raw.replyUrl = replyUrl;
   return new RelyingParty(resolveConfig(raw, dirname(resolve(configPath))), undefined).metadata();
@@ -867,6 +887,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       if (!r.body.ok) console.log(`  ${call.why}: already so (${errors.slice(0, 160)})`);
     }
     await issueSsfClientCertificate(api, get, files, args.config);
+    if (files.ssfClientKey && files.ssfClientCert) {
+      waitUntilReadable(files.ssfClientKey, 'ssf.clientKey');
+      waitUntilReadable(files.ssfClientCert, 'ssf.clientCertificate');
+    }
     await retirePinnedCertificate(api, files);
     console.log(`Shared Signals: ${files.realm} holds SSF_MANAGE and authenticates to /ssf/* with the TLS client certificate its realm issued it (mutual TLS).`);
   }
