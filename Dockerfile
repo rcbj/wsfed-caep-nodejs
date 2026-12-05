@@ -26,7 +26,14 @@ COPY scripts scripts
 # (scripts/demo-concurrency.test.ts starts it against the stub identity provider), which needs its pages.
 COPY demo/wsfed.json demo/access.ts demo/server.ts demo/sections.ts demo/
 COPY demo/public demo/public
-RUN node scripts/ensure-iya-pep.mjs && npm test
+# npm test runs the TypeScript sources. The build, then the CommonJS and ESM loads and the
+# syntax check of examples/node-http.mjs, are what the push workflow used to do on the runner.
+RUN node scripts/ensure-iya-pep.mjs && npm test \
+ && npm run build \
+ && node -e "const { RelyingParty, WsFedError } = require('./packages/wsfed-caep-nodejs'); if (typeof RelyingParty !== 'function' || typeof WsFedError !== 'function') throw new Error('require() failed');" \
+ && node --input-type=module -e "import { RelyingParty } from './packages/wsfed-caep-nodejs/dist/index.js'; if (typeof RelyingParty !== 'function') throw new Error('import failed');" \
+ && node --check packages/wsfed-caep-nodejs/examples/node-http.mjs \
+ && node scripts/version.mjs --check-manifests
 
 FROM node:26.13.1-alpine AS build
 WORKDIR /src

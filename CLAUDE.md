@@ -8,7 +8,7 @@ It follows the layout of [saml2-sp-nodejs](https://github.com/rcbj/saml2-sp-node
 
 Documentation: <https://rcbj.github.io/wsfed-caep-nodejs/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 22.18 or later. The package engines field says `>=22.18.0`. Continuous integration runs the suite on 22.18.0 and 24.22.1. The published package also loads from `require()` on Node 22.12 or later.
+Node.js 22.18 or later. The package engines field says `>=22.18.0`. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image. The engines field still allows 22.18. The published package also loads from `require()` on Node 22.12 or later.
 
 ## Layout
 
@@ -43,17 +43,12 @@ Keep `request.id` with the browser until it returns. The package README and `pac
 ## Tests
 
 ```sh
-npm ci
-npm test
-npm run build
-npm run version:check
+docker build --target test .
 ```
 
-`npm test` runs `node:test` on the TypeScript sources in `packages/wsfed-caep-nodejs/test` and on `scripts/*.test.ts`. The library tests use the stub identity provider in `test/stub-idp.ts`. `version:check` fails unless every manifest is `M.N.0`.
+The test stage runs `npm test`, `npm run build`, a CommonJS `require()` and an ESM `import` of the built package, `node --check` of `examples/node-http.mjs`, and the manifest check. `npm test` runs `node:test` on the TypeScript sources in `packages/wsfed-caep-nodejs/test` and on `scripts/*.test.ts`. The library tests use the stub identity provider in `test/stub-idp.ts`. `version:check` fails unless every manifest is `M.N.0`. The test stage is not a parent of the demo image, so `docker build .` and `docker compose build` do not run it. Do not run node or npm on the host for the suite.
 
-`docker build --target test .` runs that same `npm test` in the Node image. The test stage is not a parent of the demo image, so `docker build .` and `docker compose build` do not run it. Do not run node or npm on the host for the suite. `.github/workflows/tests.yml` still runs `npm test` on the runner. That file is separate from the nightly workflow.
-
-`.github/workflows/tests.yml` also checks that the built package loads from ESM and `require()`, syntax-checks `examples/node-http.mjs`, and builds the demo image. That image job publishes host port 3000. Do not run it while a demo is already bound there. The in-process commands above do not need the container.
+`.github/workflows/tests.yml` runs that build on every push and pull request, then builds the demo image. The demo job publishes host port 3000. Do not run it while a demo is already bound there.
 
 ## Demo
 
