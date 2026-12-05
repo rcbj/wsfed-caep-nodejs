@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { ATTRIBUTE_PROTECTED, MULTIPLE_ACCOUNTS, OWN_POLICY_IDS, PEP_EVENT, PEP_KEY_IN_SECTION, PEP_NAME, TEST_ATTRIBUTE, TEST_ATTRIBUTE_VALUE, filesOf, metadataFor, ordersPolicy, pepPlan, ssfCalls, idpMetadataUrl, parseArgs, planFor, realmOf } from './configure-iya-sts.ts';
+import { ATTRIBUTE_PROTECTED, MULTIPLE_ACCOUNTS, OWN_POLICY_IDS, PEP_EVENT, PEP_KEY_IN_SECTION, PEP_NAME, TEST_ATTRIBUTE, TEST_ATTRIBUTE_VALUE, filesOf, metadataFor, ordersPolicy, pepPlan, ssfCalls, idpMetadataUrl, parseArgs, planFor, realmOf, waitUntilReadable } from './configure-iya-sts.ts';
 import { demoPort, endpointsFor, onPort } from './redirects.mjs';
 
 describe('configure-iya-sts', () => {
@@ -163,12 +163,24 @@ describe('configure-iya-sts', () => {
     writeFileSync(metaConfig, JSON.stringify({
       realm: 'http://localhost:3000/', replyUrl: 'http://localhost:3000/wsfed',
       idpMetadata: 'https://idp.example/metadata',
+      ssf: { clientKey: 'generated/missing.key', clientCertificate: 'generated/missing.crt' },
     }));
     const xml = metadataFor(metaConfig, 'http://localhost:3001/', 'http://localhost:3001/wsfed');
     assert.match(xml, /entityID="http:\/\/localhost:3001\/"/);
     assert.match(xml, /<wsa:Address>http:\/\/localhost:3001\/wsfed<\/wsa:Address>/);
     assert.doesNotMatch(xml, /localhost:3000/);
-    assert.equal(JSON.parse(readFileSync(metaConfig, 'utf8')).realm, 'http://localhost:3000/');
+    const saved = JSON.parse(readFileSync(metaConfig, 'utf8'));
+    assert.equal(saved.realm, 'http://localhost:3000/');
+    assert.equal(saved.ssf.clientKey, 'generated/missing.key');
+  });
+
+  it('waits for a file that is already there and gives up quickly when it is not', () => {
+    const present = join(dir, 'already.txt');
+    writeFileSync(present, 'x');
+    waitUntilReadable(present, 'ssf.clientKey', 0.3);
+    const started = Date.now();
+    assert.throws(() => waitUntilReadable(join(dir, 'missing.key'), 'ssf.clientKey', 0.3), /was not a readable file/);
+    assert.ok(Date.now() - started < 2000);
   });
 
   it('plans the embedded PEP and the demo policy without making a key', () => {
