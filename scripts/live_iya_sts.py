@@ -81,7 +81,7 @@ PROFILE = {
     "status_path": "/live-status",
     "config_file": "demo/wsfed.json",
     "password_env": "WSFED_DEMO_USER_PASSWORD",
-    "test_user": "wsfed-demo-user",
+    "test_user": "wsfed-caep-nodejs-demo-user",
 }
 
 # The embedded PEP. The ALFA below stays in step with ordersPolicy() in configure-iya-sts.ts.

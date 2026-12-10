@@ -7,7 +7,7 @@
 a fresh iya-sts on LIVE_STS_PORT (default 18561), the checkout copied to a
 scratch build context, the demo image built, and the install script run inside
 that image with --pep local (the test user gets attr1=abc123). A second user,
-wsfed-demo-user-denied, gets attr1=not-abc123. The image is built again with
+wsfed-caep-nodejs-demo-user-denied, gets attr1=not-abc123. The image is built again with
 the trust chain, and the demo runs on LIVE_DEMO_PORT (default 18661) with only
 its keys and metadata mounted.
 

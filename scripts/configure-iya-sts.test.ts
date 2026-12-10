@@ -28,7 +28,7 @@ describe('configure-iya-sts', () => {
 
   it('registers the realm for wsfed with its reply URL, and fetches the per-RP federation metadata', () => {
     const files = filesOf(config);
-    const plan = planFor(files, 'https://localhost:8081', 'wsfed-demo-user');
+    const plan = planFor(files, 'https://localhost:8081', 'wsfed-caep-nodejs-demo-user');
     const create = plan[0]!;
     assert.match(create.path, /\/admin-api\/applications\/create$/);
     assert.deepEqual(create.body, {
@@ -39,7 +39,7 @@ describe('configure-iya-sts', () => {
     assert.ok(plan.some((c) => c.path === 'https://localhost:8081/wsfed/metadata/http%3A%2F%2Flocalhost%3A3000%2F'));
     assert.deepEqual(plan.find((c) => c.path.endsWith('/admin-api/config/set'))?.body, MULTIPLE_ACCOUNTS);
     assert.match(plan[plan.length - 1]!.path, /\/users\/set-attribute$/);
-    assert.deepEqual(plan[plan.length - 1]!.body, { user: 'wsfed-demo-user', attribute: TEST_ATTRIBUTE, value: TEST_ATTRIBUTE_VALUE });
+    assert.deepEqual(plan[plan.length - 1]!.body, { user: 'wsfed-caep-nodejs-demo-user', attribute: TEST_ATTRIBUTE, value: TEST_ATTRIBUTE_VALUE });
     assert.ok(plan.some((c) => c.path.endsWith('/policies/define-person-attribute')));
     assert.ok(plan.some((c) => c.path.endsWith('/users/create')));
     assert.equal(planFor(files, 'https://localhost:8081', '').some((c) => c.path.endsWith('/users/create')), false);
@@ -61,7 +61,7 @@ describe('configure-iya-sts', () => {
     ]);
     assert.deepEqual(calls[0]!.body, { application: 'http://localhost:3000/', attribute: 'oauthAllowedScope', value: 'ssf.manage' });
     assert.deepEqual(calls[1]!.body, { role: 'SSF_MANAGE', kind: 'application', member: 'http://localhost:3000/' });
-    assert.deepEqual(calls[3]!.body, { application: 'http://localhost:3000/', password: '<one-time, generated>', keyAlg: 'ec-p256', label: 'wsfed demo SSF receiver' });
+    assert.deepEqual(calls[3]!.body, { application: 'http://localhost:3000/', password: '<one-time, generated>', keyAlg: 'ec-p256', label: 'wsfed-caep-nodejs demo SSF receiver' });
     assert.ok(planFor(files, 'https://localhost:8081', '').some((c) => c.path.endsWith('/applications/issue-tls-client-certificate')));
     assert.equal(planFor(filesOf(config), 'https://localhost:8081', '').some((c) => c.path.includes('issue-tls-client-certificate')), false, 'no ssf block, no access');
     const inline = join(dir, 'wsfed-ssf-inline.json');

@@ -36,7 +36,7 @@ Register the WS-Federation relying party as usual. Its identifier is the realm, 
 
 ### 2. Create the PEP's service account
 
-The PEP signs in as a service account of its own, never as a person and never as the application. The demo's account is `pep-wsfed-demo` (`--pep-name`), credential `none`, owned by `admin-write`, and a member of `remote-peps`.
+The PEP signs in as a service account of its own, never as a person and never as the application. The demo's account is `pep-wsfed-caep-nodejs-demo` (`--pep-name`), credential `none`, owned by `admin-write`, and a member of `remote-peps`.
 
 ### 3. Make the PEP's key, certify it and bind the PEP
 
@@ -93,7 +93,7 @@ pep is configured, and the iya-pep package is not installed; install it to enabl
     "clientKey": "file:generated/ssf-client.key"
   },
   "pep": {
-    "name": "pep-wsfed-demo",
+    "name": "pep-wsfed-caep-nodejs-demo",
     "mode": "local",
     "assertionKey": "file:generated/pep-key.pem"
   }
@@ -160,7 +160,7 @@ The relying party's key pair (`privateKey`, `certificate`) and the realm-issued 
 
 ### The embedded PEP's credentials
 
-**The service account.** `pep-wsfed-demo` in the demo, no password, owned by `admin-write`, a member of `remote-peps`. The install script creates it only when it does not already exist.
+**The service account.** `pep-wsfed-caep-nodejs-demo` in the demo, no password, owned by `admin-write`, a member of `remote-peps`. The install script creates it only when it does not already exist.
 
 **The key.** `pep.assertionKey`, an EC P-256 PEM in the demo (`generated/pep-key.pem`, mode 0600, never printed, never in the image). iya-pep signs the PEP's client assertion with it and signs every DPoP proof with the same key. The install script keeps an existing key and only binds it again. Delete the file and run `--pep` again to replace it.
 
@@ -205,7 +205,7 @@ ADMIN_API_CLIENT_SECRET=… node scripts/configure-iya-sts.ts --idp https://loca
 
 The script issues the receiver's TLS client certificate on every signals-on run (`issue-tls-client-certificate`), retires a previously pinned relying-party certificate, gives the test user `attr1=abc123`, and with `--pep` does steps 2 to 6 and writes the `pep` section. `--dry-run` prints the plan and makes no key. The display name stays `wsfed-caep-nodejs demo`.
 
-`python3 scripts/live_iya_sts.py --pep` (or `LIVE_PEP=1`) runs that install with `--pep central` inside the demo image, writes `demo/wsfed.pep-local.json`, creates `wsfed-demo-user-denied` with `attr1=not-abc123`, and checks both modes: central equals local on both pages, then a policy change that arrives as the event (`via` is `event`). The result has `pep.central` and `pep.local`. Ports default to 18551 and 18651 and are never 3000, 8081, or 18481–18495. The containers are `iya-sts-live-wsfed-caep-nodejs` and `wsfed-caep-nodejs-live-demo`. The image's `demo/generated` holds only `idp-ca.pem`. The key pair, the IdP metadata, the Shared Signals client identity, and `pep-key.pem` are mounted one file each. `scripts/live_ui.py` (18561/18661) and `scripts/live_ui_browser.py` drive the same pages in a browser. `scripts/live_authzen.py` (18571/18671) does not start iya-sts when this repository has no AuthZEN table.
+`python3 scripts/live_iya_sts.py --pep` (or `LIVE_PEP=1`) runs that install with `--pep central` inside the demo image, writes `demo/wsfed.pep-local.json`, creates `wsfed-caep-nodejs-demo-user-denied` with `attr1=not-abc123`, and checks both modes: central equals local on both pages, then a policy change that arrives as the event (`via` is `event`). The result has `pep.central` and `pep.local`. Ports default to 18551 and 18651 and are never 3000, 8081, or 18481–18495. The containers are `iya-sts-live-wsfed-caep-nodejs` and `wsfed-caep-nodejs-live-demo`. The image's `demo/generated` holds only `idp-ca.pem`. The key pair, the IdP metadata, the Shared Signals client identity, and `pep-key.pem` are mounted one file each. `scripts/live_ui.py` (18561/18661) and `scripts/live_ui_browser.py` drive the same pages in a browser. `scripts/live_authzen.py` (18571/18671) does not start iya-sts when this repository has no AuthZEN table.
 
 ## See also
 

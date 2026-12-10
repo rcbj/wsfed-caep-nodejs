@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { RP_CERT, RP_KEY, idpMetadata, signedAssertion, wresult } from '../packages/wsfed-caep-nodejs/test/stub-idp.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const ALLOWED = 'wsfed-demo-user';
+const ALLOWED = 'wsfed-caep-nodejs-demo-user';
 const DENIED = 'wsfed-demo-denied';
 const PEP = 'pep-wsfed-node';
 const VERIFY = 'https://schemas.openid.net/secevent/ssf/event-type/verification';

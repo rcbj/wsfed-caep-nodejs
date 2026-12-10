@@ -73,8 +73,8 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const PEP_MODES = ['central', 'local'] as const;
 export const SSF_CLIENT_KEY = 'generated/ssf-client.key';
 export const SSF_CLIENT_CERT = 'generated/ssf-client.crt';
-export const SSF_CLIENT_LABEL = 'wsfed demo SSF receiver';
-export const PEP_NAME = 'pep-wsfed-demo';
+export const SSF_CLIENT_LABEL = 'wsfed-caep-nodejs demo SSF receiver';
+export const PEP_NAME = 'pep-wsfed-caep-nodejs-demo';
 export const PEP_KEY = 'generated/pep-key.pem';
 export const PEP_KEY_IN_SECTION = 'file:generated/pep-key.pem';
 export const PEP_GROUP = 'remote-peps';
@@ -131,7 +131,7 @@ export function usage(): string {
                   their paths (default: unset; $PUBLIC_URL). Without it, a loopback realm and
                   reply URL follow the running demo's PORT, then $PORT. Any other host is left
                   as written.
-  --test-user     The test user to create (default: wsfed-demo-user). Its password is
+  --test-user     The test user to create (default: wsfed-caep-nodejs-demo-user). Its password is
                   $WSFED_DEMO_USER_PASSWORD, or one is generated and written to
                   demo/generated/<user>.password (mode 0600); only that path is printed. With that
                   variable set, an existing user's password is replaced.
@@ -144,7 +144,7 @@ export function usage(): string {
                   configuration. Run it again with the other mode to switch; the account and
                   the key are kept, and the script's own policy is written again while its
                   PolicyId is one of OWN_POLICY_IDS (any other policy is left alone).
-  --pep-name      The PEP's service account (default: pep-wsfed-demo).
+  --pep-name      The PEP's service account (default: pep-wsfed-caep-nodejs-demo).
   --dry-run       Print what would be done, and send nothing.
 
 The management API secret is ADMIN_API_CLIENT_SECRET or STS_ADMIN_API_CLIENT_SECRET.`;
@@ -170,7 +170,7 @@ export function parseArgs(argv: readonly string[], env: NodeJS.ProcessEnv = proc
     idp: (env.IYA_STS_URL || 'https://localhost:8081').replace(/\/+$/, ''),
     publicUrl: (env.PUBLIC_URL || 'http://localhost:3000').replace(/\/+$/, ''),
     publicUrlGiven: Boolean(env.PUBLIC_URL),
-    testUser: 'wsfed-demo-user',
+    testUser: 'wsfed-caep-nodejs-demo-user',
     pep: '',
     pepName: PEP_NAME,
     dryRun: false,
