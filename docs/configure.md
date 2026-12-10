@@ -25,7 +25,7 @@ ADMIN_API_CLIENT_SECRET=… npm run configure-iya-sts
    - `POST /admin-api/applications/issue-tls-client-certificate` (`keyAlg` `ec-p256`): the realm issues the receiver its own TLS client certificate. The key is written to `ssf.clientKey` (0600, decrypted with openssl, never printed) and the leaf and chain to `ssf.clientCertificate`. A certificate the application still holds is kept. An inline PEM or an `env:` value is left alone;
    - `POST /admin-api/tls/trust/remove` and `POST /admin-api/applications/remove-certificate`: retire the relying party's self-signed certificate that earlier versions pinned, by its SHA-256. A missing anchor (`holds no anchor`, `STS-TLS-0016`), a certificate the application does not store (`stores no certificate`, `STS-ADMIN-0900`), or a 403 does not stop the run.
 6. **Fetches iya-sts's metadata for this relying party**, `/wsfed/metadata/<realm>`, checks it with the library's own reader, and saves it where `idpMetadata` points.
-7. **Creates a test user**, `wsfed-demo-user`. Its password is `WSFED_DEMO_USER_PASSWORD`, or iya-sts generates one; the script writes a generated one to `demo/generated/wsfed-demo-user.password` (created mode 0600) and prints only that path, never the password. With `WSFED_DEMO_USER_PASSWORD` set, an existing user's password is replaced. Whenever a test user exists, the script also defines the realm's custom attribute `attr1` (a token with `admin:security`, minted only for that call) and sets the user's value to `abc123`. A Security Administrator refusal is not fatal: the script says what to add on the console and carries on.
+7. **Creates a test user**, `wsfed-caep-nodejs-demo-user`. Its password is `WSFED_DEMO_USER_PASSWORD`, or iya-sts generates one; the script writes a generated one to `demo/generated/wsfed-caep-nodejs-demo-user.password` (created mode 0600) and prints only that path, never the password. With `WSFED_DEMO_USER_PASSWORD` set, an existing user's password is replaced. Whenever a test user exists, the script also defines the realm's custom attribute `attr1` (a token with `admin:security`, minted only for that call) and sets the user's value to `abc123`. A Security Administrator refusal is not fatal: the script says what to add on the console and carries on.
 8. **`--pep [central|local]`** (local when the mode is left out) sets up the embedded PEP: the service account, `generated/pep-key.pem` (0600), the catalogue row `subject.acr` = `urn:example:acr`, the application's own policy, and a `pep` section. The realm root is never touched. `--dry-run` prints that plan and makes no key. See [Using the remote PEP](remote-pep.md).
 
 Every step can be run again.
@@ -35,7 +35,7 @@ Every step can be run again.
 | `--idp url` | iya-sts is not at `https://localhost:8081` (or `$IYA_STS_URL`). A trust realm's base, `https://host/realm/<id>`, registers in that realm. |
 | `--config path` | Another configuration file. |
 | `--test-user name`, `--no-test-user` | Another test user, or none. A test user also receives `attr1=abc123`. |
-| `--pep [central\|local]`, `--pep-name name` | Set up the embedded PEP. A bare `--pep` is `local`. The account defaults to `pep-wsfed-demo`. |
+| `--pep [central\|local]`, `--pep-name name` | Set up the embedded PEP. A bare `--pep` is `local`. The account defaults to `pep-wsfed-caep-nodejs-demo`. |
 | `--dry-run` | Print the plan and send nothing. |
 
 ### The management API secret
