@@ -1,6 +1,6 @@
 # wsfed-caep-nodejs
 
-A **WS-Federation relying party** for server-side Node.js applications: the passive requestor profile of WS-Federation 1.2 (`wsignin1.0`, `wsignout1.0`, `wsignoutcleanup1.0`), with the token a **SAML 2.0 assertion**, validated strictly and decrypted when it is encrypted, and a **CAEP and RISC receiver** that ends the application's sessions when the identity provider says so. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (an optional peer dependency pinned to a commit, needed only for a `pep` section, which is refused without it). Everything else is `node:crypto` and `node:https`.
+A **WS-Federation relying party** for server-side Node.js applications: the passive requestor profile of WS-Federation 1.2 (`wsignin1.0`, `wsignout1.0`, `wsignoutcleanup1.0`), with the token a **SAML 2.0 assertion**, validated strictly and decrypted when it is encrypted, and a **CAEP and RISC receiver** that ends the application's sessions when the identity provider says so. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 24.8+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (an optional peer dependency pinned to a commit, needed only for a `pep` section, which is refused without it). Everything else is `node:crypto` and `node:https`.
 
 **Documentation:** <https://rcbj.github.io/wsfed-caep-nodejs/> (guide, Shared Signals handlers, API reference)
 
@@ -40,7 +40,7 @@ From JavaScript it is the same without the types:
 
 ```js
 import { RelyingParty } from 'wsfed-caep-nodejs';           // ESM
-const { RelyingParty } = require('wsfed-caep-nodejs');       // CommonJS, Node 22.12+
+const { RelyingParty } = require('wsfed-caep-nodejs');       // CommonJS, Node 24.8+
 ```
 
 ## The configuration
@@ -102,10 +102,66 @@ Every sign-in response:
 - **No DOCTYPE**, and no two elements sharing an ID (by local name, so `wsu:Id` counts), which is how a signature is made to point at the wrong element.
 - **The response**: `wa=wsignin1.0`, POSTed, with `wresult`; exactly one RequestSecurityTokenResponse, its `AppliesTo` (when present) this realm, its `Lifetime` not passed, its `TokenType` (when present) SAML 2.0, and exactly one token in its `RequestedSecurityToken`.
 - **A SAML 2.0 assertion.** A SAML 1.1 assertion, the default token many identity providers issue to a WS-Federation relying party, is refused with a message saying how to ask for SAML 2.0.
-- **The assertion's signature, always required**, against the identity provider's own certificates from its metadata, never against a certificate the message carries. In WS-Federation the response around the assertion is not signed, so the assertion's signature is the only one. RSA-SHA256/384/512 (RSA keys of 2048 bits or more), ECDSA-SHA256/384 (P-256, P-384 or P-521; SignatureValue raw `r || s`, DER also read), ML-DSA-44/65/87 and SLH-DSA-SHA2-128s (pure, empty context; the `http://www.w3.org/2026/08/xmldsig-more#` URIs of draft-eastlake-rfc9231bis-xmlsec-uris-11, an individual draft whose URIs may change). The certificate in metadata may hold an RSA, EC, ML-DSA or SLH-DSA key; each method runs only with a key of its own kind. SHA-1 and HMAC are refused. Verified with node:crypto (`src/xml-algorithms.ts`, registered on xml-crypto in place of its own methods); the post-quantum methods need Node.js 24.7 or later. `test/sig-interop-xml.test.ts` runs every method against interop vectors made by iya-sts's signer. It must be an enveloped signature of the assertion: one reference, to its ID, with only the enveloped and canonicalization transforms.
+- **The assertion's signature, always required**, against the identity provider's own certificates from its metadata, never against a certificate the message carries. In WS-Federation the response around the assertion is not signed, so the assertion's signature is the only one. The methods, and the key each needs, are under [Signature algorithms](#signature-algorithms). It must be an enveloped signature of the assertion: one reference, to its ID, with only the enveloped and canonicalization transforms.
 - **What was signed is what is read.** Once the signature verifies, the assertion is parsed from the XML that was signed, so a forged element beside it is not seen.
 - **The assertion**: the identity provider as Issuer; a bearer `SubjectConfirmation` that has not expired, has no `NotBefore`, and has no `InResponseTo` (there was no AuthnRequest; one that answers a SAML request belongs to a SAML Web SSO exchange, not to this one) and whose `Recipient`, if the identity provider sets one, is the reply URL; `Conditions` in their time window; this realm in every `AudienceRestriction`; an `AuthnStatement`, its `SessionNotOnOrAfter` not passed.
 - **Once only**: the assertion's ID is remembered until it could no longer be presented. The default `MemoryReplayCache` is one process's. Give `RelyingParty` a shared `replayCache` when the application runs several.
+
+## Signature algorithms
+
+Everything this library verifies, by its exact identifier. An algorithm not in these tables is refused.
+
+### JWS
+
+| Algorithm | Kind | Verified on | Notes |
+|---|---|---|---|
+| `RS256` | RSA PKCS#1 v1.5, SHA-256 | Security Event Tokens | RSA key of 2048 bits or more |
+| `RS384` | RSA PKCS#1 v1.5, SHA-384 | Security Event Tokens | RSA key of 2048 bits or more |
+| `RS512` | RSA PKCS#1 v1.5, SHA-512 | Security Event Tokens | RSA key of 2048 bits or more |
+| `PS256` | RSASSA-PSS, SHA-256 | Security Event Tokens | RSA key of 2048 bits or more; salt the hash length |
+| `PS384` | RSASSA-PSS, SHA-384 | Security Event Tokens | RSA key of 2048 bits or more; salt the hash length |
+| `PS512` | RSASSA-PSS, SHA-512 | Security Event Tokens | RSA key of 2048 bits or more; salt the hash length |
+| `ES256` | ECDSA P-256, SHA-256 | Security Event Tokens | `crv` P-256; signature `r \|\| s`, 64 octets |
+| `ES384` | ECDSA P-384, SHA-384 | Security Event Tokens | `crv` P-384; signature `r \|\| s`, 96 octets |
+| `ES512` | ECDSA P-521, SHA-512 | Security Event Tokens | `crv` P-521; signature `r \|\| s`, 132 octets |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | Security Event Tokens | `crv` secp256k1; signature `r \|\| s`, 64 octets |
+| `EdDSA` | EdDSA (RFC 8037) on Ed25519 or Ed448 | Security Event Tokens | the key's `crv` decides which; an OKP key on another curve is not a candidate |
+| `Ed25519` | EdDSA on Ed25519, fully specified (RFC 9864) | Security Event Tokens | `crv` Ed25519 only |
+| `ML-DSA-44` | ML-DSA (FIPS 204), pure, empty context | Security Event Tokens | AKP key (RFC 9964) whose `alg` is ML-DSA-44 |
+| `ML-DSA-65` | ML-DSA (FIPS 204), pure, empty context | Security Event Tokens | AKP key whose `alg` is ML-DSA-65 |
+| `ML-DSA-87` | ML-DSA (FIPS 204), pure, empty context | Security Event Tokens | AKP key whose `alg` is ML-DSA-87 |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205), pure | Security Event Tokens | AKP key whose `alg` is SLH-DSA-SHA2-128s; draft name |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205), pure | Security Event Tokens | AKP key whose `alg` is SLH-DSA-SHAKE-128s; draft name |
+| `ML-DSA-44-ES256` | Composite: ML-DSA-44 and ECDSA P-256 | Security Event Tokens | -07 and -03; draft name |
+| `ML-DSA-65-ES256` | Composite: ML-DSA-65 and ECDSA P-256 | Security Event Tokens | -07 and -03; draft name |
+| `ML-DSA-65-ES384` | Composite: ML-DSA-65 and ECDSA P-384 | Security Event Tokens | -07 and -03; draft name |
+| `ML-DSA-87-ES384` | Composite: ML-DSA-87 and ECDSA P-384 | Security Event Tokens | -07 and -03; draft name |
+| `ML-DSA-44-Ed25519` | Composite: ML-DSA-44 and Ed25519 | Security Event Tokens | -07 and -03; draft name |
+| `ML-DSA-65-Ed25519` | Composite: ML-DSA-65 and Ed25519 | Security Event Tokens | -03 name (dropped from -07) |
+| `ML-DSA-87-Ed448` | Composite: ML-DSA-87 and Ed448 | Security Event Tokens | -03 name (dropped from -07) |
+
+### XML Signature
+
+| Algorithm (SignatureMethod URI) | Kind | Verified on | Notes |
+|---|---|---|---|
+| `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` | RSA PKCS#1 v1.5, SHA-256 (RFC 9231) | the SAML 2.0 assertion in the sign-in response (enveloped signature) | RSA certificate key of 2048 bits or more |
+| `http://www.w3.org/2001/04/xmldsig-more#rsa-sha384` | RSA PKCS#1 v1.5, SHA-384 (RFC 9231) | the SAML 2.0 assertion in the sign-in response (enveloped signature) | RSA certificate key of 2048 bits or more |
+| `http://www.w3.org/2001/04/xmldsig-more#rsa-sha512` | RSA PKCS#1 v1.5, SHA-512 (RFC 9231) | the SAML 2.0 assertion in the sign-in response (enveloped signature) | RSA certificate key of 2048 bits or more |
+| `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256` | ECDSA, SHA-256 (RFC 9231) | the SAML 2.0 assertion in the sign-in response (enveloped signature) | EC certificate key on P-256, P-384 or P-521; SignatureValue raw `r \|\| s`, DER also read |
+| `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384` | ECDSA, SHA-384 (RFC 9231) | the SAML 2.0 assertion in the sign-in response (enveloped signature) | EC certificate key on P-256, P-384 or P-521; SignatureValue raw `r \|\| s`, DER also read |
+| `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44` | ML-DSA-44 (FIPS 204), pure, empty context | the SAML 2.0 assertion in the sign-in response (enveloped signature) | ML-DSA-44 certificate key (RFC 9881) |
+| `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65` | ML-DSA-65 (FIPS 204), pure, empty context | the SAML 2.0 assertion in the sign-in response (enveloped signature) | ML-DSA-65 certificate key (RFC 9881) |
+| `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87` | ML-DSA-87 (FIPS 204), pure, empty context | the SAML 2.0 assertion in the sign-in response (enveloped signature) | ML-DSA-87 certificate key (RFC 9881) |
+| `http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s` | SLH-DSA-SHA2-128s (FIPS 205), pure, empty context | the SAML 2.0 assertion in the sign-in response (enveloped signature) | SLH-DSA-SHA2-128s certificate key (RFC 9909) |
+
+- **XML keys.** The identity provider's certificates come from its metadata, never from the message. A metadata certificate may hold an RSA key (2048 bits or more), an EC key on P-256, P-384 or P-521, an ML-DSA-44, ML-DSA-65 or ML-DSA-87 key, or an SLH-DSA-SHA2-128s key; each method runs only with a key of its own kind. Digests: SHA-256, SHA-384, SHA-512.
+- **The `http://www.w3.org/2026/08/xmldsig-more#` URIs** are those of draft-eastlake-rfc9231bis-xmlsec-uris-11, an individual draft whose URIs may change.
+- **Composites** (draft-ietf-jose-pq-composite-sigs): the -07 encoding (ECDSA public key `0x04 || x || y`, DER signature) and the -03 encoding (`x || y`, `r || s`) are both accepted. Both halves must verify; the ML-DSA half uses the algorithm's label as its FIPS 204 context. ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 are -03 names, not in -07. ML-DSA-44, ML-DSA-65 and ML-DSA-87 are registered (RFC 9964); the SLH-DSA and composite names are draft names and may change.
+- **JWS keys.** The key is chosen by `kid` from the transmitter's JWKS, never from the token, and must fit the algorithm: `kty`, the EC curve, the OKP `crv`, and an AKP key's `alg` (required). A key whose `use` is not `sig` is not a candidate. RSA keys under 2048 bits are refused.
+- **Refused.** `alg` `none`; HS256, HS384 and HS512 (a transmitter signs with its private key); a JWS header with `crit`; XML Signature with SHA-1 (rsa-sha1, ecdsa-sha1, a SHA-1 digest), HMAC or DSA.
+- **Runtime.** Every signature is checked with `node:crypto` and the OpenSSL 3.5 bundled with Node.js; no other cryptography library. `xml-crypto` (MIT) and `@xmldom/xmldom` (MIT) parse and canonicalize the XML, with xml-crypto's own signature methods replaced by this library's (`src/xml-algorithms.ts`). **Node.js 24.8.0 or later** (`engines` `>=24.8.0`): 24.7 ignores an ML-DSA context string and has no SLH-DSA. Continuous integration runs the suite on 24.8.0 as well as in the Node 26.13.1 image.
+- **iya-sts ECDSA (rcbj/iya-sts#2692).** Until that defect is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested in a RequestSecurityTokenResponse (in WS-Federation it always is), because iya-sts omits the exclusive canonicalization transform. This library follows XML Signature and does not work around it.
+- **Interop.** Every algorithm above is verified against vectors made by iya-sts's own signer, in `packages/wsfed-caep-nodejs/test/fixtures/sig-interop`: `packages/wsfed-caep-nodejs/test/sig-interop.test.ts` (JWS, also through the SET receiver) and `packages/wsfed-caep-nodejs/test/sig-interop-xml.test.ts` (XML Signature). Each fails if an algorithm on the library's list has no passing vector.
 
 ## Encryption
 
@@ -151,7 +207,7 @@ await signals.untrack(session.id);
 ```
 
 - **One stream, found or created.** `start()` reads `/.well-known/ssf-configuration`. It reuses the application's poll stream (`GET` on the configuration endpoint lists the caller's streams) or creates one, then polls.
-- **Every SET is verified before anything acts on it**: the signature against the transmitter's JWKS (RS/PS 256/384/512; ES256, ES384, ES512, ES256K; EdDSA on Ed25519 and Ed448, the key's `crv` deciding; ML-DSA-44/65/87; SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s; the seven composite ML-DSA algorithms, -07 and -03 encodings. node:crypto alone; the post-quantum ones need Node.js 24.7+. The key is chosen by `kid`, never from the token, and must fit the algorithm), `iss`, `aud` (the stream's), `typ` and `jti`. A SET is acknowledged only once handled. One it refuses is reported in `setErrs` and changes nothing.
+- **Every SET is verified before anything acts on it**: the signature against the transmitter's JWKS (any algorithm under [Signature algorithms](#signature-algorithms); the key is chosen by `kid`, never from the token, and must fit the algorithm), `iss`, `aud` (the stream's), `typ` and `jti`. A SET is acknowledged only once handled. One it refuses is reported in `setErrs` and changes nothing.
 - **Matching events to sessions.** `track()` records three things from the sign-in:
   - the person's subject, read from the claim `subjectAttribute` names, which defaults to the `nameidentifier` claim iya-sts and AD FS issue (`urn:uuid:…` on iya-sts);
   - their email address (the `emailaddress` claim, among others);
