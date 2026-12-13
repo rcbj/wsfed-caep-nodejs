@@ -319,7 +319,7 @@ export async function buildPep(config: ResolvedConfig, issuer: string): Promise<
     const thumbprint = jwkThumbprint(config.privateKey);
     const pepKey = pep.keyThumbprint();
     if (thumbprint && pepKey && thumbprint === pepKey) {
-      throw new WsFedError('config', 'pep.assertionKey is the relying party\'s privateKey (its signing and decryption key); the PEP needs a key of its own');
+      throw new WsFedError('config', 'pep.assertionKey is the relying party\'s privateKey (its decryption key); the PEP needs a key of its own');
     }
   }
   // Keep the engine module on the wrapper so decide() can build Subject and Access.

@@ -4,7 +4,7 @@
 //
 // wsfed-caep-nodejs's command line: the two things a relying party may need before its first sign-in.
 //
-//   wsfed-caep-nodejs generate-keys --config wsfed.json [--cn name] [--days n] [--bits n] [--force]
+//   wsfed-caep-nodejs generate-keys --config wsfed.json [--cn name] [--days n] [--bits n] [--type t] [--force]
 //   wsfed-caep-nodejs generate-keys --key rp.key --cert rp.crt --cn name
 //   wsfed-caep-nodejs metadata --config wsfed.json [--out rp-metadata.xml]
 
@@ -13,15 +13,18 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveConfig, type WsFedConfig } from './config.ts';
 import { RelyingParty } from './relying-party.ts';
-import { createSelfSignedKeyPair } from './x509.ts';
+import { KEY_TYPES, createSelfSignedKeyPair, type KeyType } from './x509.ts';
 
 export const USAGE = `Usage:
-  wsfed-caep-nodejs generate-keys --config <wsfed.json> [--cn <name>] [--days <n>] [--bits <n>] [--force]
-  wsfed-caep-nodejs generate-keys --key <file> --cert <file> [--cn <name>] [--days <n>] [--bits <n>] [--force]
-      A new RSA key and a self-signed certificate, written where the configuration's privateKey and
-      certificate point (or to --key and --cert). Refuses to replace existing files without --force.
-      The key decrypts encrypted assertions and can authenticate the Shared Signals receiver (mutual
-      TLS); WS-Federation itself signs nothing. The common name defaults to one naming the realm.
+  wsfed-caep-nodejs generate-keys --config <wsfed.json> [--cn <name>] [--days <n>] [--bits <n>] [--type <type>] [--force]
+  wsfed-caep-nodejs generate-keys --key <file> --cert <file> [--cn <name>] [--days <n>] [--bits <n>] [--type <type>] [--force]
+      A new key and a certificate, written where the configuration's privateKey and certificate point
+      (or to --key and --cert). Refuses to replace existing files without --force. --type is rsa (the
+      default; --bits 2048, 3072 or 4096), ec-p256, ec-p384, ec-p521 (ECDH-ES; iya-sts refuses EC
+      encryption keys in metadata until rcbj/iya-sts#2710), or ml-kem-512, ml-kem-768, ml-kem-1024
+      (its certificate is signed by a throwaway RSA key). The key decrypts encrypted assertions, and an
+      RSA or EC key can authenticate the Shared Signals receiver (mutual TLS); WS-Federation itself
+      signs nothing. The common name defaults to one naming the realm.
 
   wsfed-caep-nodejs metadata --config <wsfed.json> [--out <file>]
       This relying party's federation metadata, from the configuration (and its certificate, when it
@@ -89,7 +92,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2), out:
     const bits = str(args.bits) ? Number(args.bits) : undefined;
     if (days !== undefined && !(Number.isInteger(days) && days > 0)) throw new Error('--days must be a positive whole number');
     if (bits !== undefined && ![2048, 3072, 4096].includes(bits)) throw new Error('--bits must be 2048, 3072 or 4096');
-    const pair = createSelfSignedKeyPair({ commonName, ...(days ? { days } : {}), ...(bits ? { bits } : {}) });
+    const type = str(args.type) ? String(args.type) : 'rsa';
+    if (!(KEY_TYPES as readonly string[]).includes(type)) throw new Error(`--type must be one of ${KEY_TYPES.join(', ')}`);
+    if (bits !== undefined && type !== 'rsa') throw new Error('--bits is for an RSA key');
+    const pair = createSelfSignedKeyPair({ commonName, type: type as KeyType, ...(days ? { days } : {}), ...(bits ? { bits } : {}) });
     mkdirSync(dirname(key), { recursive: true });
     mkdirSync(dirname(cert), { recursive: true });
     writeFileSync(key, pair.privateKeyPem, { mode: 0o600 });
