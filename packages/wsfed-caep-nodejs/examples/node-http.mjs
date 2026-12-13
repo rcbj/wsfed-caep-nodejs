@@ -13,7 +13,7 @@
 //
 // It keeps sessions in memory and signs its cookies with a per-process secret: enough to show every call
 // the library needs, not a production session store. From CommonJS, `require('wsfed-caep-nodejs')`
-// gives the same exports (Node 24.8 or later).
+// gives the same exports (Node 24.22.1 or later).
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
