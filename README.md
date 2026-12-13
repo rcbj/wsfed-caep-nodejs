@@ -134,9 +134,11 @@ All of it is public.
 
 ## Signature algorithms
 
+### Verified
+
 Everything this library verifies, by its exact identifier. An algorithm not in these tables is refused.
 
-### JWS
+#### JWS
 
 | Algorithm | Kind | Verified on | Notes |
 |---|---|---|---|
@@ -165,7 +167,7 @@ Everything this library verifies, by its exact identifier. An algorithm not in t
 | `ML-DSA-65-Ed25519` | Composite: ML-DSA-65 and Ed25519 | Security Event Tokens | -03 name (dropped from -07) |
 | `ML-DSA-87-Ed448` | Composite: ML-DSA-87 and Ed448 | Security Event Tokens | -03 name (dropped from -07) |
 
-### XML Signature
+#### XML Signature
 
 | Algorithm (SignatureMethod URI) | Kind | Verified on | Notes |
 |---|---|---|---|
@@ -187,6 +189,37 @@ Everything this library verifies, by its exact identifier. An algorithm not in t
 - **Runtime.** Every signature is checked with `node:crypto` and the OpenSSL 3.5 bundled with Node.js; no other cryptography library. `xml-crypto` (MIT) and `@xmldom/xmldom` (MIT) parse and canonicalize the XML, with xml-crypto's own signature methods replaced by this library's (`src/xml-algorithms.ts`). **Node.js 24.22.1 or later** (`engines` `>=24.22.1`), the release that fixes HTTP2Shell (CVE-2026-111497). Every signature algorithm works from Node.js 24.8.0 (24.7 ignores an ML-DSA context string and has no SLH-DSA). Continuous integration runs the suite on 24.22.1 as well as in the Node 26.13.1 image.
 - **iya-sts ECDSA (rcbj/iya-sts#2692).** Until that defect is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested in a RequestSecurityTokenResponse (in WS-Federation it always is), because iya-sts omits the exclusive canonicalization transform. This library follows XML Signature and does not work around it.
 - **Interop.** Every algorithm above is verified against vectors made by iya-sts's own signer, in `packages/wsfed-caep-nodejs/test/fixtures/sig-interop`: `packages/wsfed-caep-nodejs/test/sig-interop.test.ts` (JWS, also through the SET receiver) and `packages/wsfed-caep-nodejs/test/sig-interop-xml.test.ts` (XML Signature). Each fails if an algorithm on the library's list has no passing vector.
+
+### Signed by the library
+
+This library signs nothing in WS-Federation. A `wsignin1.0` or `wsignout1.0` request is a plain URL (the passive requestor profile has no request signature), and the relying party's federation metadata (`writeRpMetadata`) is not signed. Its key pair is for decryption and, optionally, for TLS.
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| The self-signed certificate made by `createSelfSignedKeyPair` and `npx wsfed-caep-nodejs generate-keys` (`src/x509.ts`) | `sha256WithRSAEncryption` (1.2.840.113549.1.1.11) | the only one | a new RSA key, 3072 bits by default; the command line takes `--bits` 2048, 3072 or 4096. keyUsage `digitalSignature` and `keyEncipherment` | `--bits` / `bits` |
+| The Shared Signals receiver's mutual TLS (`ssf.clientCertificate` and `ssf.clientKey`, else the relying party's key pair) | the TLS handshake's `CertificateVerify` is signed by Node.js's TLS stack (OpenSSL) with the scheme TLS negotiates; the library itself signs nothing | — | the certificate's key (EC P-256 from the realm's TLS client CA in the demo, or the RSA key pair) | `ssf.clientCertificate`, `ssf.clientKey` |
+
+The embedded PEP's RFC 7523 assertion and DPoP proofs are signed by the optional `iya-pep` package with `pep.assertionKey`, not by this library.
+
+## Encryption algorithms
+
+The library decrypts; it never encrypts. Everything is `node:crypto` (`decryptElement` in `src/encryption.ts`), with the relying party's RSA `privateKey` (any other key type is refused when the configuration is read; no minimum size is checked).
+
+**Decrypted (received).** The decrypted assertion must still carry its own valid signature. No JWE is decrypted: a Security Event Token must be a compact JWS.
+
+| What | Key management (key transport) | Content encryption | Refused | Config |
+|---|---|---|---|---|
+| An `EncryptedAssertion` in the `RequestedSecurityToken`, or a bare `xenc:EncryptedData` there (how AD FS encrypts a WS-Federation token) | RSA-OAEP only: `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p`, `http://www.w3.org/2009/xmlenc11#rsa-oaep`. OAEP digest `http://www.w3.org/2000/09/xmldsig#sha1` (the default when no `DigestMethod` is given), `http://www.w3.org/2001/04/xmlenc#sha256`, `http://www.w3.org/2001/04/xmldsig-more#sha384`, `http://www.w3.org/2001/04/xmlenc#sha512`; MGF1 `http://www.w3.org/2009/xmlenc11#mgf1sha1` (the default), `#mgf1sha256`, `#mgf1sha384`, `#mgf1sha512`, which must use the same hash as the digest. The `EncryptedKey` may be in the `EncryptedData`'s `KeyInfo` or beside it | `http://www.w3.org/2009/xmlenc11#aes128-gcm`, `#aes192-gcm`, `#aes256-gcm` (12-byte IV, 16-byte tag); `http://www.w3.org/2001/04/xmlenc#aes128-cbc`, `#aes192-cbc`, `#aes256-cbc` (16-byte IV, XML Encryption padding). The unwrapped key must be the cipher's length | RSA PKCS#1 v1.5 key transport (`http://www.w3.org/2001/04/xmlenc#rsa-1_5`); OAEP whose MGF1 hash differs from its digest; key agreement (ECDH-ES, DH) and AES key wrap (`kw-aes*`); 3DES (`tripledes-cbc`); any other URI | `privateKey` and `certificate` (an RSA key; both or neither). `wantAssertionsEncrypted` (default `false`) refuses an assertion that is not encrypted. Something encrypted with no `privateKey` configured fails with `decryption` |
+| An `EncryptedID` in the assertion's `Subject` | as above | as above | as above | as above |
+| An `EncryptedAttribute` in an `AttributeStatement` | as above | as above | as above | as above |
+
+**Encrypted (sent):** nothing.
+
+**Published:** with a key pair, `writeRpMetadata` puts the certificate in `<md:KeyDescriptor use="encryption">` with these `EncryptionMethod`s, strongest first: `http://www.w3.org/2009/xmlenc11#aes256-gcm`, `#aes128-gcm`, `http://www.w3.org/2009/xmlenc11#rsa-oaep`, `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p`. AES-CBC and AES-192-GCM are accepted on receipt but not advertised.
+
+TLS is Node.js's (`node:tls`), not the library's.
+
+**Other cryptography:** the `wctx` request id, 20 random bytes from `node:crypto` `randomBytes`; Reference digests `sha256`, `sha384`, `sha512` (SHA-1 refused) in XML signature verification; the PEP-key check's RFC 7638 SHA-256 thumbprint; the generated certificate's subjectKeyIdentifier, SHA-1 of the public key (RFC 5280 method 1, an identifier, not a signature).
 
 ## License
 
