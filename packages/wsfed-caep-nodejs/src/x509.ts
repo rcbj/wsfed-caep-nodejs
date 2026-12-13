@@ -58,6 +58,15 @@ function subjectPublicKeyBits(spki: Buffer): Buffer {
 const name = (cn: string) => seq(set(seq(oid('2.5.4.3'), tlv(0x0c, Buffer.from(cn, 'utf8')))));
 const SHA256_RSA = seq(oid('1.2.840.113549.1.1.11'), Buffer.from([0x05, 0x00]));
 
+/** The key types `generate-keys` makes. */
+export const KEY_TYPES = ['rsa', 'ec-p256', 'ec-p384', 'ec-p521', 'ml-kem-512', 'ml-kem-768', 'ml-kem-1024'] as const;
+export type KeyType = (typeof KEY_TYPES)[number];
+const EC: Record<string, { curve: string; hash: string; sigOid: string }> = {
+  'ec-p256': { curve: 'prime256v1', hash: 'sha256', sigOid: '1.2.840.10045.4.3.2' },
+  'ec-p384': { curve: 'secp384r1', hash: 'sha384', sigOid: '1.2.840.10045.4.3.3' },
+  'ec-p521': { curve: 'secp521r1', hash: 'sha512', sigOid: '1.2.840.10045.4.3.4' },
+};
+
 export interface KeyPairOptions {
   /** The certificate's subject (and issuer) common name. */
   commonName: string;
@@ -65,6 +74,13 @@ export interface KeyPairOptions {
   days?: number;
   /** The RSA modulus length. Default 3072. */
   bits?: number;
+  /**
+   * The key type. Default `rsa`. `ec-*` keys decrypt by ECDH-ES (iya-sts refuses them in SP metadata
+   * until rcbj/iya-sts#2710). An ML-KEM key cannot sign, so its certificate is signed by a throwaway RSA
+   * key that is discarded (issuer `<commonName> issuer`); an identity provider pins the certificate
+   * itself, as it does a self-signed one. An ML-KEM key pair is no TLS client identity.
+   */
+  type?: KeyType;
 }
 
 export interface KeyPair {
@@ -75,7 +91,10 @@ export interface KeyPair {
   certificate: X509Certificate;
 }
 
-/** A new RSA key and a self-signed certificate for it, with the key usages token encryption and TLS client authentication need. */
+/**
+ * A new key (RSA by default; EC or ML-KEM by `type`) and a certificate for it, with the key usages token
+ * encryption (and, for RSA and EC, TLS client authentication) need.
+ */
 export function createSelfSignedKeyPair(options: KeyPairOptions): KeyPair {
   return selfSignedKeyPair(options, randomBytes);
 }
@@ -97,7 +116,20 @@ export function certificateSerial(random: Buffer): Buffer {
 /** createSelfSignedKeyPair, with its source of random bytes passed in so a test can choose them. @internal */
 export function selfSignedKeyPair(options: KeyPairOptions, random: (size: number) => Buffer): KeyPair {
   const days = options.days ?? 1095;
-  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: options.bits ?? 3072 });
+  const type = options.type ?? 'rsa';
+  if (!KEY_TYPES.includes(type)) throw new Error(`the key type must be one of ${KEY_TYPES.join(', ')}`);
+  const ec = EC[type];
+  const kem = type.startsWith('ml-kem-');
+  const { privateKey, publicKey } = ec
+    ? generateKeyPairSync('ec', { namedCurve: ec.curve })
+    : kem ? generateKeyPairSync(type as 'ml-kem-768')
+      : generateKeyPairSync('rsa', { modulusLength: options.bits ?? 3072 });
+  // Who signs the certificate: the key itself, or, for ML-KEM, a throwaway RSA key.
+  const issuerKey = kem ? generateKeyPairSync('rsa', { modulusLength: 3072 }).privateKey : privateKey;
+  const issuerName = kem ? `${options.commonName} issuer` : options.commonName;
+  const sigAlg = ec ? seq(oid(ec.sigOid)) : SHA256_RSA;
+  // keyUsage: RSA digitalSignature + keyEncipherment; EC digitalSignature + keyAgreement; ML-KEM keyEncipherment.
+  const usage = ec ? Buffer.from([0x03, 0x88]) : kem ? Buffer.from([0x05, 0x20]) : Buffer.from([0x05, 0xa0]);
   const serial = certificateSerial(random(16));
   const notBefore = new Date(Date.now() - 60_000);
   const notAfter = new Date(notBefore.getTime() + days * 86_400_000);
@@ -108,26 +140,26 @@ export function selfSignedKeyPair(options: KeyPairOptions, random: (size: number
   // alone, and two of them called CN=localhost:3000 shadow each other (rcbj/iya-sts#1242).
   const keyId = createHash('sha1').update(subjectPublicKeyBits(spki)).digest();
   const extensions = tlv(0xa3, seq(
-    // subjectKeyIdentifier, and authorityKeyIdentifier naming the same key: it issued itself.
+    // subjectKeyIdentifier, and authorityKeyIdentifier naming the same key when it issued itself.
     seq(oid('2.5.29.14'), tlv(0x04, tlv(0x04, keyId))),
-    seq(oid('2.5.29.35'), tlv(0x04, seq(tlv(0x80, keyId)))),
+    ...(kem ? [] : [seq(oid('2.5.29.35'), tlv(0x04, seq(tlv(0x80, keyId))))]),
     // basicConstraints, critical: not a CA.
     seq(oid('2.5.29.19'), tlv(0x01, Buffer.from([0xff])), tlv(0x04, seq())),
-    // keyUsage, critical: digitalSignature and keyEncipherment.
-    seq(oid('2.5.29.15'), tlv(0x01, Buffer.from([0xff])), tlv(0x04, tlv(0x03, Buffer.from([0x05, 0xa0])))),
+    // keyUsage, critical.
+    seq(oid('2.5.29.15'), tlv(0x01, Buffer.from([0xff])), tlv(0x04, tlv(0x03, usage))),
   ));
   const tbs = seq(
     tlv(0xa0, tlv(0x02, Buffer.from([0x02]))),
     tlv(0x02, serial),
-    SHA256_RSA,
-    name(options.commonName),
+    sigAlg,
+    name(issuerName),
     seq(time(notBefore), time(notAfter)),
     name(options.commonName),
     spki,
     extensions,
   );
-  const signature = sign('sha256', tbs, privateKey);
-  const der = seq(tbs, SHA256_RSA, tlv(0x03, Buffer.concat([Buffer.from([0]), signature])));
+  const signature = sign(ec ? ec.hash : 'sha256', tbs, issuerKey);
+  const der = seq(tbs, sigAlg, tlv(0x03, Buffer.concat([Buffer.from([0]), signature])));
   const certificatePem = `-----BEGIN CERTIFICATE-----\n${der.toString('base64').replace(/(.{64})/g, '$1\n').replace(/\n$/, '')}\n-----END CERTIFICATE-----\n`;
   const certificate = new X509Certificate(certificatePem);
   return { privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, certificatePem, certificate };

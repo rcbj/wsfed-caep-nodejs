@@ -72,6 +72,8 @@ export interface ValidationContext {
   decryptionKey: KeyObject | undefined;
   clockSkewMs: number;
   wantAssertionsEncrypted: boolean;
+  /** Accept AES-CBC content. */
+  allowCbcEncryption: boolean;
   replayCache: ReplayCache;
   now?: Date;
 }
@@ -149,7 +151,7 @@ export async function validateToken(wresult: string, ctx: ValidationContext): Pr
   } else if (is(token, NS.saml, 'EncryptedAssertion') || is(token, NS.xenc, 'EncryptedData')) {
     if (!ctx.decryptionKey) throw new WsFedError('decryption', 'the assertion is encrypted, and this relying party has no privateKey to decrypt it with');
     encrypted = true;
-    assertionXml = decryptElement(token, ctx.decryptionKey);
+    assertionXml = decryptElement(token, ctx.decryptionKey, { allowCbc: ctx.allowCbcEncryption });
     const decrypted = parseXml(assertionXml, 'the decrypted assertion');
     assertUniqueIds(decrypted);
     assertion = decrypted.documentElement;
@@ -184,7 +186,7 @@ export async function validateToken(wresult: string, ctx: ValidationContext): Pr
   const encryptedId = child(subject, NS.saml, 'EncryptedID');
   if (!nameIdEl && encryptedId) {
     if (!ctx.decryptionKey) throw new WsFedError('decryption', 'the NameID is encrypted, and this relying party has no privateKey to decrypt it with');
-    nameIdEl = parseXml(decryptElement(encryptedId, ctx.decryptionKey), 'the decrypted NameID').documentElement;
+    nameIdEl = parseXml(decryptElement(encryptedId, ctx.decryptionKey, { allowCbc: ctx.allowCbcEncryption }), 'the decrypted NameID').documentElement;
     if (!is(nameIdEl, NS.saml, 'NameID')) invalid('the EncryptedID does not hold a NameID');
   }
   if (!nameIdEl || !text(nameIdEl)) invalid('the assertion\'s Subject has no NameID');
@@ -254,7 +256,7 @@ export async function validateToken(wresult: string, ctx: ValidationContext): Pr
     // signature covers its ciphertext, so it was verified above like everything else.
     const decrypted = children(statement, NS.saml, 'EncryptedAttribute').map((e) => {
       if (!ctx.decryptionKey) throw new WsFedError('decryption', 'an attribute is encrypted, and this relying party has no privateKey to decrypt it with');
-      const el = parseXml(decryptElement(e, ctx.decryptionKey), 'the decrypted attribute').documentElement;
+      const el = parseXml(decryptElement(e, ctx.decryptionKey, { allowCbc: ctx.allowCbcEncryption }), 'the decrypted attribute').documentElement;
       if (!is(el, NS.saml, 'Attribute')) invalid('an EncryptedAttribute does not hold an Attribute');
       return el;
     });
