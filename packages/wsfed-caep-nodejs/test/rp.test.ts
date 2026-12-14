@@ -258,13 +258,14 @@ describe('the sign-in response', () => {
     await rejects(post(rp, result, '_r'), 'replay');
   });
 
-  it('decrypts an encrypted assertion: EncryptedAssertion, and AD FS\'s bare EncryptedData', async () => {
+  it('decrypts an encrypted assertion: EncryptedAssertion, and AD FS\'s bare EncryptedData; AES-CBC only with allowCbcEncryption', async () => {
     const rp = await RelyingParty.create(config());
-    for (const cipher of ['aes-256-gcm', 'aes-128-cbc'] as const) {
-      const who = await post(rp, wresult({ token: encrypt(signedAssertion().xml, cipher) }), '_r');
-      assert.equal(who.nameId, 'alice-1234', cipher);
-      assert.equal(who.encrypted, true);
-    }
+    const who = await post(rp, wresult({ token: encrypt(signedAssertion().xml, 'aes-256-gcm') }), '_r');
+    assert.equal(who.nameId, 'alice-1234');
+    assert.equal(who.encrypted, true);
+    await rejects(post(rp, wresult({ token: encrypt(signedAssertion().xml, 'aes-128-cbc') }), '_r'), 'decryption', /^the encrypted XML could not be decrypted$/);
+    const cbc = await RelyingParty.create(config({ allowCbcEncryption: true }));
+    assert.equal((await post(cbc, wresult({ token: encrypt(signedAssertion().xml, 'aes-128-cbc') }), '_r')).nameId, 'alice-1234');
     assert.equal((await post(rp, wresult({ token: encrypt(signedAssertion().xml, 'aes-256-gcm', 'oaep256', null) }), '_r')).encrypted, true);
   });
 
@@ -277,7 +278,7 @@ describe('the sign-in response', () => {
     const last = values[values.length - 1]![1]!;
     const bytes = Buffer.from(last, 'base64');
     bytes[20] = bytes[20]! ^ 1;
-    await rejects(post(rp, wresult({ token: enc.replace(last, bytes.toString('base64')) }), '_r'), 'decryption');
+    await rejects(post(rp, wresult({ token: enc.replace(last, bytes.toString('base64')) }), '_r'), 'decryption', /^the encrypted XML could not be decrypted$/);
   });
 
   it('an encrypted assertion needs a key; an EncryptedAttribute is decrypted', async () => {

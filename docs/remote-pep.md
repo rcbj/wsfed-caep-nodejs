@@ -104,7 +104,7 @@ pep is configured, and the iya-pep package is not installed; install it to enabl
 
 The PEP's key must not be one of the application's keys. The messages are:
 
-- `pep.assertionKey is the relying party's privateKey (its signing and decryption key); the PEP needs a key of its own`
+- `pep.assertionKey is the relying party's privateKey (its decryption key); the PEP needs a key of its own`
 - `the receiver's TLS client key is pep.assertionKey; the PEP needs a key of its own`
 
 The receiver's TLS identity is `ssf.clientCertificate` and `ssf.clientKey` together, or the relying party's own key pair when that pair is absent.

@@ -1,6 +1,6 @@
 # wsfed-caep-nodejs
 
-A **WS-Federation relying party** for server-side Node.js applications: the passive requestor profile of WS-Federation 1.2 (`wsignin1.0`, `wsignout1.0`, `wsignoutcleanup1.0`), with the token a **SAML 2.0 assertion**, validated strictly and decrypted when it is encrypted, and a **CAEP and RISC receiver** that ends the application's sessions when the identity provider says so. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 22.12+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (an optional peer dependency pinned to a commit, needed only for a `pep` section, which is refused without it). Everything else is `node:crypto` and `node:https`.
+A **WS-Federation relying party** for server-side Node.js applications: the passive requestor profile of WS-Federation 1.2 (`wsignin1.0`, `wsignout1.0`, `wsignoutcleanup1.0`), with the token a **SAML 2.0 assertion**, validated strictly and decrypted when it is encrypted, and a **CAEP and RISC receiver** that ends the application's sessions when the identity provider says so. Written in TypeScript, usable from JavaScript (ESM, or `require()` on Node 24.22.1+). Runtime dependencies: [`xml-crypto`](https://github.com/node-saml/xml-crypto), [`@xmldom/xmldom`](https://github.com/xmldom/xmldom), and, optionally, [`iya-pep`](https://github.com/rcbj/iya-pep-nodejs) (an optional peer dependency pinned to a commit, needed only for a `pep` section, which is refused without it). Everything else is `node:crypto` and `node:https`.
 
 **Documentation:** <https://rcbj.github.io/wsfed-caep-nodejs/> (guide, Shared Signals handlers, API reference)
 
@@ -40,7 +40,7 @@ From JavaScript it is the same without the types:
 
 ```js
 import { RelyingParty } from 'wsfed-caep-nodejs';           // ESM
-const { RelyingParty } = require('wsfed-caep-nodejs');       // CommonJS, Node 22.12+
+const { RelyingParty } = require('wsfed-caep-nodejs');       // CommonJS, Node 24.22.1+
 ```
 
 ## The configuration
@@ -58,10 +58,11 @@ const { RelyingParty } = require('wsfed-caep-nodejs');       // CommonJS, Node 2
 | `realm` | required | This relying party's realm: the `wtrealm` it sends, the audience every assertion must name, and its metadata's entityID. |
 | `replyUrl` | required | The reply URL (`wreply`): where the identity provider posts the token, and sends `wsignoutcleanup1.0`. |
 | `idpMetadata` | required | The identity provider's federation metadata: a file path, an `https` URL (plain `http` only to a loopback host), or the XML. Its entityID, passive requestor endpoint, token types and signing certificates are read from it. |
-| `privateKey`, `certificate` | — | An RSA key and its certificate (file paths relative to the configuration file, or the PEM). Encrypted assertions are decrypted with it, the metadata publishes it as the encryption key, and the Shared Signals receiver presents it as a TLS client certificate when `ssf.clientCertificate` is unset. WS-Federation itself signs nothing. |
+| `privateKey`, `certificate` | — | A key and its certificate (file paths relative to the configuration file, or the PEM): RSA of 2048 bits or more, EC P-256/P-384/P-521, or ML-KEM-512/768/1024 (see [Encryption algorithms](../../docs/algorithms.md#encryption-algorithms); iya-sts refuses EC in metadata until rcbj/iya-sts#2710). Encrypted assertions are decrypted with it, the metadata publishes it as the encryption key, and the Shared Signals receiver presents an RSA or EC pair as a TLS client certificate when `ssf.clientCertificate` is unset. WS-Federation itself signs nothing. |
 | `ssf.clientCertificate`, `ssf.clientKey` | — | The receiver's own TLS identity, both or neither: PEM or a `file:` path. The install script fills them from `issue-tls-client-certificate`. |
 | `pep` | — | The embedded remote PEP. Absent means no PEP. `mode` defaults to `local`. `pdpUrl` defaults to the identity provider's entityID. `application` defaults to the realm. `assertionKey` must not be `privateKey` or the receiver's TLS key. Needs the optional `iya-pep` package; refused without it. `decide` takes `action`, `resourceType`, `resourceId`, and optionally `actionProperties`, `resourceProperties` and `context`, and answers the package's `Decision` (`kind` `Permit`, `Deny` or `Unavailable`). `httpStatus()` is 200 only for a Permit. |
 | `wantAssertionsEncrypted` | `false` | Refuse an assertion that is not encrypted. Needs the key pair. |
+| `allowCbcEncryption` | `false` | Decrypt AES-CBC content (unauthenticated) as well as AES-GCM, and advertise it in the metadata. |
 | `requestTokenType` | `true` | Ask for a SAML 2.0 assertion with a `wreq` RequestSecurityToken naming its TokenType. Turn off only for an identity provider that refuses `wreq` and issues SAML 2.0 to this realm by itself. |
 | `idpCa` | — | PEM certificate(s) to trust for TLS to the identity provider (the metadata URL), in addition to node's own store. |
 | `idpEntityId` | — | For metadata that is an aggregate: which identity provider. |
@@ -102,14 +103,14 @@ Every sign-in response:
 - **No DOCTYPE**, and no two elements sharing an ID (by local name, so `wsu:Id` counts), which is how a signature is made to point at the wrong element.
 - **The response**: `wa=wsignin1.0`, POSTed, with `wresult`; exactly one RequestSecurityTokenResponse, its `AppliesTo` (when present) this realm, its `Lifetime` not passed, its `TokenType` (when present) SAML 2.0, and exactly one token in its `RequestedSecurityToken`.
 - **A SAML 2.0 assertion.** A SAML 1.1 assertion, the default token many identity providers issue to a WS-Federation relying party, is refused with a message saying how to ask for SAML 2.0.
-- **The assertion's signature, always required**, against the identity provider's own certificates from its metadata, never against a certificate the message carries. In WS-Federation the response around the assertion is not signed, so the assertion's signature is the only one. RSA-SHA256/384/512 only; SHA-1 is refused. It must be an enveloped signature of the assertion: one reference, to its ID, with only the enveloped and canonicalization transforms.
+- **The assertion's signature, always required**, against the identity provider's own certificates from its metadata, never against a certificate the message carries. In WS-Federation the response around the assertion is not signed, so the assertion's signature is the only one. The methods, and the key each needs, are under [Signature algorithms](../../docs/algorithms.md#signature-algorithms). It must be an enveloped signature of the assertion: one reference, to its ID, with only the enveloped and canonicalization transforms.
 - **What was signed is what is read.** Once the signature verifies, the assertion is parsed from the XML that was signed, so a forged element beside it is not seen.
 - **The assertion**: the identity provider as Issuer; a bearer `SubjectConfirmation` that has not expired, has no `NotBefore`, and has no `InResponseTo` (there was no AuthnRequest; one that answers a SAML request belongs to a SAML Web SSO exchange, not to this one) and whose `Recipient`, if the identity provider sets one, is the reply URL; `Conditions` in their time window; this realm in every `AudienceRestriction`; an `AuthnStatement`, its `SessionNotOnOrAfter` not passed.
 - **Once only**: the assertion's ID is remembered until it could no longer be presented. The default `MemoryReplayCache` is one process's. Give `RelyingParty` a shared `replayCache` when the application runs several.
 
-## Encryption
+## Signature and encryption algorithms
 
-An `EncryptedAssertion`, or a bare `xenc:EncryptedData` in the `RequestedSecurityToken` (how AD FS encrypts a WS-Federation token), is decrypted with `node:crypto`, and so are `EncryptedID` and `EncryptedAttribute`: AES-GCM or AES-CBC content, the key wrapped with RSA-OAEP (`rsa-oaep-mgf1p`, or XML Encryption 1.1 `rsa-oaep` with one hash for digest and MGF1). **RSA PKCS#1 v1.5 key transport is refused.** The metadata publishes the encryption key and the algorithms accepted. The assertion inside must still be signed.
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../../docs/algorithms.md).
 
 ## Shared Signals: CAEP and RISC
 
@@ -151,7 +152,7 @@ await signals.untrack(session.id);
 ```
 
 - **One stream, found or created.** `start()` reads `/.well-known/ssf-configuration`. It reuses the application's poll stream (`GET` on the configuration endpoint lists the caller's streams) or creates one, then polls.
-- **Every SET is verified before anything acts on it**: the signature against the transmitter's JWKS (RS, PS, ES, EdDSA; the key chosen by `kid`, never from the token), `iss`, `aud` (the stream's), `typ` and `jti`. A SET is acknowledged only once handled. One it refuses is reported in `setErrs` and changes nothing.
+- **Every SET is verified before anything acts on it**: the signature against the transmitter's JWKS (any algorithm under [Signature algorithms](../../docs/algorithms.md#signature-algorithms); the key is chosen by `kid`, never from the token, and must fit the algorithm), `iss`, `aud` (the stream's), `typ` and `jti`. A SET is acknowledged only once handled. One it refuses is reported in `setErrs` and changes nothing.
 - **Matching events to sessions.** `track()` records three things from the sign-in:
   - the person's subject, read from the claim `subjectAttribute` names, which defaults to the `nameidentifier` claim iya-sts and AD FS issue (`urn:uuid:…` on iya-sts);
   - their email address (the `emailaddress` claim, among others);

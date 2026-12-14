@@ -8,8 +8,8 @@ A **WS-Federation relying party** for **server-side** Node.js applications: the 
 
 - **The passive requestor profile** of WS-Federation 1.2: `wsignin1.0` (with `wfresh`, `wauth`, `whr`), the response POSTed to the reply URL, `wsignout1.0` and `wsignoutcleanup1.0`.
 - **SAML 2.0 assertions**, asked for with a `wreq` RequestSecurityToken, in either WS-Trust shape (February 2005, or 1.3 in a collection). A SAML 1.1 token is refused.
-- **Strict validation**: the assertion's signature always required, verified only against the identity provider's metadata certificates and read from what was signed (no signature wrapping); audience, recipient, time window, `wctx` correlation, and each assertion accepted once.
-- **Encryption**: `EncryptedAssertion`, AD FS's bare `EncryptedData`, `EncryptedID` and `EncryptedAttribute` decrypted with `node:crypto` (AES-GCM/CBC, RSA-OAEP; PKCS#1 v1.5 refused).
+- **Strict validation**: the assertion's signature always required, verified only against the identity provider's metadata certificates (every method under [Signature algorithms](algorithms.md#signature-algorithms)) and read from what was signed (no signature wrapping); audience, recipient, time window, `wctx` correlation, and each assertion accepted once.
+- **Encryption**: `EncryptedAssertion`, AD FS's bare `EncryptedData`, `EncryptedID` and `EncryptedAttribute` decrypted with `node:crypto`; the exact algorithms are under [Encryption algorithms](algorithms.md#encryption-algorithms).
 - **Federation metadata both ways**: this relying party's written from its configuration, the identity provider's read from a file or a URL.
 - **CAEP and RISC**: an OpenID Shared Signals receiver that ends the application's sessions when the identity provider revokes a session or disables an account, whether or not the browser is open. `"signals": false` turns this off. The default is on. Sign-in is unchanged. The relying party does not start a receiver; the application, and the demo, should not start one when the flag is false.
 - **An embedded remote PEP**: ask iya-sts whether this sign-in may read or write a resource. `httpStatus()` is 200 only for a Permit. See [Using the remote PEP](remote-pep.md).
@@ -25,6 +25,10 @@ npm install wsfed-caep-nodejs
 ## Plain http is for loopback only
 
 The library fetches the identity provider's federation metadata (when `idpMetadata` is a URL) and calls the Shared Signals transmitter (configuration, JWKS, stream and poll). Each of these uses https. A plain `http://` URL is refused before any connection, with a `WsFedError` of that fetch's code (`metadata`, `ssf`) naming only the scheme and host, unless the host is loopback: `127.0.0.0/8`, `::1` or `localhost`. A URL with userinfo is never treated as loopback, and a URL with whitespace or a control character is refused. There is no setting to allow it. Your own realm and reply URL may be http; they are never fetched.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).
 
 ## Where to read
 

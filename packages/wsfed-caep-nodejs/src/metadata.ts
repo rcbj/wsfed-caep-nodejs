@@ -11,6 +11,7 @@
 //     the key an identity provider may encrypt assertions to.
 
 import { X509Certificate } from 'node:crypto';
+import { contentCiphers, keyMethodsFor } from './encryption.ts';
 import { WsFedError } from './errors.ts';
 import { NS, SAML2_TOKEN_TYPES, attr, children, descendants, escapeXml, is, parseXml, pemBody, text, toPem, wsaAddresses, xsiType } from './xml.ts';
 
@@ -111,19 +112,26 @@ export function readIdpMetadata(xml: string, entityId?: string): IdpMetadata {
   return { entityId: id, passiveRequestorEndpoint: passive, tokenTypesOffered, signingCertificates };
 }
 
-const ENCRYPTION_METHODS = [
-  'http://www.w3.org/2009/xmlenc11#aes256-gcm',
-  'http://www.w3.org/2009/xmlenc11#aes128-gcm',
-  'http://www.w3.org/2009/xmlenc11#rsa-oaep',
-  'http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p',
-];
+/**
+ * What the metadata's encryption key advertises: exactly what `decryptElement` accepts with this key:
+ * the content ciphers (AES-GCM, and AES-CBC only when `allowCbcEncryption` is on), then the key
+ * transport, agreement or KEM for the key's type (RSA-OAEP; ECDH-ES with AES-KW; the key's ML-KEM).
+ */
+export function encryptionMethods(certificate: X509Certificate, allowCbc = false): string[] {
+  return [...contentCiphers(allowCbc), ...keyMethodsFor(certificate.publicKey)];
+}
 
 /** What goes into this relying party's metadata. */
 export interface RpMetadataInput {
   realm: string;
   replyUrl: string;
-  /** The encryption certificate, when the relying party has a key pair. */
+  /**
+   * The encryption certificate, when the relying party has a key pair: RSA, EC or ML-KEM. iya-sts
+   * refuses metadata whose encryption key is EC until rcbj/iya-sts#2710.
+   */
   certificate?: X509Certificate;
+  /** Whether AES-CBC content is accepted (`allowCbcEncryption`), so advertised. Default false. */
+  allowCbc?: boolean;
 }
 
 const endpoint = (local: string, address: string) =>
@@ -139,7 +147,7 @@ export function writeRpMetadata(input: RpMetadataInput): string {
   // an identity provider that reads them picks from these, and never PKCS#1 v1.5.
   const key = input.certificate
     ? `    <md:KeyDescriptor use="encryption">
-      <ds:KeyInfo><ds:X509Data><ds:X509Certificate>${pemBody(input.certificate.toString())}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>${ENCRYPTION_METHODS.map((m) => `\n      <md:EncryptionMethod Algorithm="${m}"/>`).join('')}
+      <ds:KeyInfo><ds:X509Data><ds:X509Certificate>${pemBody(input.certificate.toString())}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>${encryptionMethods(input.certificate, input.allowCbc).map((m) => `\n      <md:EncryptionMethod Algorithm="${m}"/>`).join('')}
     </md:KeyDescriptor>
 `
     : '';

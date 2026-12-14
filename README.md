@@ -132,6 +132,10 @@ All of it is public.
 - **Development checks fewer passwords.** iya-sts's development sign-in page checks no password: the username is the identity. Product checks the test user's password.
 - **The PEP's credential is the same in both modes:** its certified key and the `remote-peps` membership.
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## License
 
 MIT © 2026 Iya CyberSecurity Solutions, LLC. See [LICENSE](LICENSE).

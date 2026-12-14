@@ -13,6 +13,7 @@
 import { createPrivateKey, X509Certificate, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { decryptionKeyProblem } from './encryption.ts';
 import { WsFedError } from './errors.ts';
 
 /**
@@ -34,7 +35,12 @@ export interface WsFedConfig {
   /** The identity provider's federation metadata: an http(s) URL, a file path, or the XML itself. */
   idpMetadata: string;
 
-  /** The RSA private key encrypted assertions are decrypted with: a PEM file path, or the PEM. Required with `wantAssertionsEncrypted`. */
+  /**
+   * The private key encrypted assertions are decrypted with: a PEM file path, or the PEM. RSA (2048 bits
+   * or more; RSA-OAEP), EC P-256/P-384/P-521 (ECDH-ES), or ML-KEM-512/768/1024. Required with
+   * `wantAssertionsEncrypted`. iya-sts refuses SP metadata with an EC encryption key until
+   * rcbj/iya-sts#2710.
+   */
   privateKey?: string;
   /** The certificate for that key: a PEM file path, or the PEM. Published in the metadata as the encryption key. */
   certificate?: string;
@@ -46,6 +52,11 @@ export interface WsFedConfig {
   clockSkewSeconds?: number;
   /** Refuse an assertion that is not encrypted to this relying party's key. Default false. */
   wantAssertionsEncrypted?: boolean;
+  /**
+   * Accept AES-CBC encrypted content (unauthenticated; xmlenc#aes128-cbc, aes192-cbc, aes256-cbc).
+   * Default false: only AES-GCM is decrypted.
+   */
+  allowCbcEncryption?: boolean;
   /** Accept a sign-in response nobody asked for (identity-provider-initiated sign-in). Default false. */
   allowUnsolicited?: boolean;
   /**
@@ -90,6 +101,7 @@ export interface ResolvedConfig {
   idpEntityId?: string;
   clockSkewMs: number;
   wantAssertionsEncrypted: boolean;
+  allowCbcEncryption: boolean;
   allowUnsolicited: boolean;
   requestTokenType: boolean;
   /**
@@ -111,7 +123,8 @@ export interface ResolvedConfig {
 /** The receiver's TLS client identity: `ssf.clientCertificate` and `ssf.clientKey`, else the relying party's key pair. */
 export function ssfTlsClient(config: ResolvedConfig): { cert: string; key: string } | undefined {
   if (config.ssfClientCertificate && config.ssfClientKey) return { cert: config.ssfClientCertificate, key: config.ssfClientKey };
-  if (config.certificate && config.privateKey) {
+  // An ML-KEM key cannot sign a TLS handshake, so it is no client identity.
+  if (config.certificate && config.privateKey && ['rsa', 'ec'].includes(config.privateKey.asymmetricKeyType ?? '')) {
     const exported: string | NodeJS.ArrayBufferView = config.privateKey.export({ type: 'pkcs8', format: 'pem' });
     const key = typeof exported === 'string' ? exported : Buffer.from(exported).toString('utf8');
     return { cert: config.certificate.toString(), key };
@@ -171,6 +184,7 @@ export function resolveConfig(config: WsFedConfig, baseDir = process.cwd()): Res
     idpMetadata,
     clockSkewMs: skew * 1000,
     wantAssertionsEncrypted: flag(config.wantAssertionsEncrypted, false, 'wantAssertionsEncrypted'),
+    allowCbcEncryption: flag(config.allowCbcEncryption, false, 'allowCbcEncryption'),
     allowUnsolicited: flag(config.allowUnsolicited, false, 'allowUnsolicited'),
     requestTokenType: flag(config.requestTokenType, true, 'requestTokenType'),
   };
@@ -189,7 +203,8 @@ export function resolveConfig(config: WsFedConfig, baseDir = process.cwd()): Res
       if (err instanceof WsFedError) throw err;
       throw new WsFedError('config', `the private key or certificate cannot be read: ${(err as Error).message}`, { cause: err });
     }
-    if (privateKey.asymmetricKeyType !== 'rsa') throw new WsFedError('config', `the private key is ${privateKey.asymmetricKeyType}; an RSA key is required`);
+    const problem = decryptionKeyProblem(privateKey);
+    if (problem) throw new WsFedError('config', `privateKey cannot decrypt assertions: ${problem}`);
     if (!certificate.checkPrivateKey(privateKey)) throw new WsFedError('config', 'the certificate is not for the private key');
     out.privateKey = privateKey;
     out.certificate = certificate;

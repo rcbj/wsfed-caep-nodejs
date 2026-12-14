@@ -194,6 +194,7 @@ export class RelyingParty {
       realm: this.config.realm,
       replyUrl: this.config.replyUrl,
       ...(this.config.certificate ? { certificate: this.config.certificate } : {}),
+      allowCbc: this.config.allowCbcEncryption,
     });
   }
 
@@ -265,6 +266,7 @@ export class RelyingParty {
       decryptionKey: this.config.privateKey,
       clockSkewMs: this.config.clockSkewMs,
       wantAssertionsEncrypted: this.config.wantAssertionsEncrypted,
+      allowCbcEncryption: this.config.allowCbcEncryption,
       replayCache: this.#replayCache,
     });
     const login: WsFedLogin = { ...token };
