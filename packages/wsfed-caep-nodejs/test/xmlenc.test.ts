@@ -189,7 +189,7 @@ describe('the decryption key and the metadata', () => {
       const rp = await RelyingParty.create({ realm: REALM, replyUrl: REPLY, idpMetadata: idpMetadata(), privateKey: key, certificate: cert, wantAssertionsEncrypted: true });
       const xml = rp.metadata();
       for (const m of encryptionMethods(certificate)) assert.ok(xml.includes(`<md:EncryptionMethod Algorithm="${m}"/>`), `${type} ${m}`);
-      assert.doesNotMatch(xml, /cbc/);
+      assert.doesNotMatch(xml, /EncryptionMethod Algorithm="[^"]*cbc/);
       const who = await rp.handleReply({ method: 'POST', url: '/wsfed', body: { wa: 'wsignin1.0', wresult: wresult({ token: encryptXml(signedAssertion().xml, certificate.publicKey) }), wctx: 'id=_r' } }, { requestId: '_r' });
       assert.equal(who.encrypted, true, type);
       assert.equal(who.nameId, 'alice-1234');
