@@ -12,6 +12,11 @@ It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/ws-feder
 | [`demo`](demo) | A traditional server-rendered web application, run in one container. |
 | [`scripts/configure-iya-sts.ts`](scripts/configure-iya-sts.ts) | The install script. Registers the demo on a running iya-sts as a WS-Federation relying party, writes the iya-sts listener CA trust chain to the file `idpCa` names, and reads iya-sts's federation metadata back. |
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Install
 
 ```sh
