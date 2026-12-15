@@ -275,12 +275,12 @@ describe('concurrency: the demo with many browsers', () => {
     // nothing, not even through a later sign-in of the browser that planted it.
     const mallory = new Browser();
     await signIn(mallory, 'mallory');
-    const planted = mallory.value('aset')!;
+    const planted = mallory.value('wsfed_caep_nodejs_sid')!;
     const victim = new Browser();
-    victim.set('aset', planted);
+    victim.set('wsfed_caep_nodejs_sid', planted);
     const signedIn = await signIn(victim, 'trent');
     assert.equal(signedIn.status, 303, log);
-    assert.notEqual(victim.value('aset'), planted, 'the set has a new id');
+    assert.notEqual(victim.value('wsfed_caep_nodejs_sid'), planted, 'the set has a new id');
     assert.equal(await canOpen(victim, signedIn.account), true);
     assert.equal(await canOpen(mallory, signedIn.account), false, 'the planted id does not reach the person who signed in');
     const again = await signIn(mallory, 'mallory');
@@ -288,13 +288,13 @@ describe('concurrency: the demo with many browsers', () => {
     assert.equal(await canOpen(mallory, signedIn.account), false, 'nor does a sign-in of the browser that planted it');
     assert.equal(await canOpen(victim, again.account), false, 'and the planter is not added to the victim\'s set');
 
-    // Set cookies planted between /login and the reply, the cross-site one (`wsfed_cleanup`) included:
+    // Set cookies planted between /login and the reply, the cross-site one (`wsfed_caep_nodejs_cleanup`) included:
     // the reply is refused, not merged into the planted set.
     const other = new Browser();
     const started = await other.request('/login');
-    other.set('aset', mallory.value('aset')!);
-    const cleanup = mallory.jar.get('wsfed_cleanup')!;
-    other.set('wsfed_cleanup', cleanup.value, cleanup.sameSite, cleanup.path);
+    other.set('wsfed_caep_nodejs_sid', mallory.value('wsfed_caep_nodejs_sid')!);
+    const cleanup = mallory.jar.get('wsfed_caep_nodejs_cleanup')!;
+    other.set('wsfed_caep_nodejs_cleanup', cleanup.value, cleanup.sameSite, cleanup.path);
     const [refused] = await replyTogether(other, [[started, 'victor']]);
     assert.equal(refused!.status, 400, log);
     assert.equal((await liveStatus(mallory)).subject, 'mallory', 'the planted set is unchanged');
