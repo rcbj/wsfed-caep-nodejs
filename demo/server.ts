@@ -5,7 +5,7 @@
 // passive requestor profile, carrying a SAML 2.0 assertion) through wsfed-caep-nodejs. node:http and
 // nothing else; Node runs this TypeScript file as it is.
 //
-// SEVERAL PEOPLE IN ONE BROWSER. The browser holds one cookie, `aset`, naming an ACCOUNT SET: the people
+// SEVERAL PEOPLE IN ONE BROWSER. The browser holds one cookie, `wsfed_caep_nodejs_sid`, naming an ACCOUNT SET: the people
 // signed in to it, each a session of their own (their own sign-in, events and live channel). Which one
 // a tab shows is in its URL, `/u/<account>/`, an id stable for as long as that person stays signed in, so
 // two tabs can show two people at once and an account that ends never makes another tab show someone else.
@@ -54,11 +54,11 @@
 // await between reading the set and writing it, so two sign-ins finishing at once cannot lose an account.
 //
 // ACCOUNT SETS AND SIGN-IN. /login gives the browser's live account set a fresh id before it sends the
-// browser away, so an `aset` cookie planted earlier no longer reaches the set the person signs in to,
-// and records that id in the sealed `wsfed_pending` cookie. The reply merges into that recorded set only
+// browser away, so an `wsfed_caep_nodejs_sid` cookie planted earlier no longer reaches the set the person signs in to,
+// and records that id in the sealed `wsfed_caep_nodejs_pending` cookie. The reply merges into that recorded set only
 // while it is live; it never renames it, so two tabs of one browser finishing at once both land in it,
-// and it clears only its own request id. A reply that carries a live set cookie (`aset` on a same-site
-// POST, or `wsfed_cleanup`) naming another set is refused, neither merged into it nor replacing it. No
+// and it clears only its own request id. A reply that carries a live set cookie (`wsfed_caep_nodejs_sid` on a same-site
+// POST, or `wsfed_caep_nodejs_cleanup`) naming another set is refused, neither merged into it nor replacing it. No
 // set id ever leads to another one.
 //
 // A browser with no set yet that finishes two sign-ins at the same moment keeps one of them. The first
@@ -68,11 +68,11 @@
 // and the tab is told to sign in again. The claim is by request id, which only that browser's sealed
 // cookie carries, so it can never place or drop a sign-in in another browser.
 //
-// Three cookies. `wsfed_pending` holds the outstanding sign-in ids (the `id` in each wctx) and the set
+// Three cookies. `wsfed_caep_nodejs_pending` holds the outstanding sign-in ids (the `id` in each wctx) and the set
 // they were started from, HMAC-signed, path / (so /login sees the ids of tabs already signing in), and
 // SameSite=None: the identity provider posts the sign-in response from a CROSS-SITE page, and a Lax
-// cookie is not sent on that POST. `aset` is the account set, SameSite=Lax, set by /login and the reply
-// URL. `wsfed_cleanup` names the account set too, sealed, scoped to the reply URL and
+// cookie is not sent on that POST. `wsfed_caep_nodejs_sid` is the account set, SameSite=Lax, set by /login and the reply
+// URL. `wsfed_caep_nodejs_cleanup` names the account set too, sealed, scoped to the reply URL and
 // SameSite=None, because the identity provider's wsignoutcleanup1.0 arrives as a cross-site IMAGE load,
 // which carries no Lax cookie either.
 
@@ -206,7 +206,7 @@ interface Session {
   signals: LoggedEvent[];
 }
 const sessions = new Map<string, Session>();
-// Account sets: the browser's `aset` cookie names one; it lists the sessions of the people signed in there.
+// Account sets: the browser's `wsfed_caep_nodejs_sid` cookie names one; it lists the sessions of the people signed in there.
 const accountSets = new Map<string, string[]>();
 
 /**
@@ -462,7 +462,7 @@ function cookie(name: string, value: string, opts: { path?: string; maxAge?: num
 
 /** The accounts signed in to this browser, in the order they were added, expired ones dropped. */
 function accountsOf(req: IncomingMessage): Array<{ sid: string; session: Session }> {
-  return accountsOfSet(cookies(req).aset);
+  return accountsOfSet(cookies(req).wsfed_caep_nodejs_sid);
 }
 
 function accountsOfSet(setId: string | undefined): Array<{ sid: string; session: Session }> {
@@ -649,7 +649,7 @@ interface Pending {
   ids: string[];
   /**
    * The browser's account set when the sign-in began, under the fresh id /login gave it. The reply URL
-   * cannot read the `aset` cookie itself: the sign-in response is a CROSS-SITE POST, on which a
+   * cannot read the `wsfed_caep_nodejs_sid` cookie itself: the sign-in response is a CROSS-SITE POST, on which a
    * SameSite=Lax cookie is not sent. This cookie is SameSite=None and sealed, so it carries the set across.
    */
   set?: string;
@@ -770,14 +770,14 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       ...(add || again ? { forceAuthn: true } : {}),
     });
     // Keep the last few outstanding ids, so two tabs signing in at once both succeed.
-    const before = unseal<Pending>(cookies(req).wsfed_pending)?.ids ?? [];
-    const setNow = cookies(req).aset;
+    const before = unseal<Pending>(cookies(req).wsfed_caep_nodejs_pending)?.ids ?? [];
+    const setNow = cookies(req).wsfed_caep_nodejs_sid;
     // The browser's live set gets a fresh id before anyone signs in to it (see ACCOUNT SETS above).
     const set = setNow && accountSets.has(setNow) ? renewSet(setNow) : undefined;
-    const setCookies = [cookie('wsfed_pending', sealed({ ids: [request.id, ...before].slice(0, 3), ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })];
+    const setCookies = [cookie('wsfed_caep_nodejs_pending', sealed({ ids: [request.id, ...before].slice(0, 3), ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })];
     if (set) {
       const maxAge = setMaxAge(set);
-      setCookies.push(cookie('aset', set, { maxAge }), cookie('wsfed_cleanup', sealed({ set }), { path: replyPath(rp), maxAge, sameSite: 'None' }));
+      setCookies.push(cookie('wsfed_caep_nodejs_sid', set, { maxAge }), cookie('wsfed_caep_nodejs_cleanup', sealed({ set }), { path: replyPath(rp), maxAge, sameSite: 'None' }));
     }
     res.writeHead(302, { location: request.url, 'set-cookie': setCookies, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
     res.end();
@@ -786,13 +786,13 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   // The reply URL, for the identity provider's sign-out cleanup: loaded as a one-pixel image from its
   // sign-out page. It names no person, so every account in this browser is signed out of here, as iya-sts's
-  // own wsignoutcleanup1.0 signs out all of them. The set comes from `wsfed_cleanup`, the one cookie a
+  // own wsignoutcleanup1.0 signs out all of them. The set comes from `wsfed_caep_nodejs_cleanup`, the one cookie a
   // cross-site image load carries; where a browser blocks it, CAEP session-revoked still ends the sessions.
   if (url.pathname === REPLY_PATH && (method === 'GET' || method === 'POST')) {
     const rp = await relyingParty();
     const body = method === 'POST' ? await readBody(req) : undefined;
     if (rp.isSignOutCleanup({ method, url: req.url ?? '/', body })) {
-      const set = unseal<{ set: string }>(cookies(req).wsfed_cleanup)?.set ?? cookies(req).aset;
+      const set = unseal<{ set: string }>(cookies(req).wsfed_caep_nodejs_cleanup)?.set ?? cookies(req).wsfed_caep_nodejs_sid;
       const ended = accountsOfSet(set);
       for (const { sid } of ended) {
         endSession(sid);
@@ -800,10 +800,10 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
         tell(sid, 'signed-out', { type: 'wsignoutcleanup1.0', reason: 'signed out at the identity provider' });
       }
       console.log(`wsignoutcleanup1.0: ${ended.length} account(s) signed out of this browser`);
-      return send(res, 200, GIF, { 'content-type': 'image/gif', 'set-cookie': cookie('wsfed_cleanup', '', { path: replyPath(rp), maxAge: 0, sameSite: 'None' }) });
+      return send(res, 200, GIF, { 'content-type': 'image/gif', 'set-cookie': cookie('wsfed_caep_nodejs_cleanup', '', { path: replyPath(rp), maxAge: 0, sameSite: 'None' }) });
     }
-    const pending = unseal<Pending>(cookies(req).wsfed_pending);
-    const clearPending = cookie('wsfed_pending', '', { maxAge: 0, sameSite: 'None' });
+    const pending = unseal<Pending>(cookies(req).wsfed_caep_nodejs_pending);
+    const clearPending = cookie('wsfed_caep_nodejs_pending', '', { maxAge: 0, sameSite: 'None' });
     try {
       const login = await rp.handleReply({ method, url: req.url ?? '/', body }, { requestId: pending?.ids });
       // From here to the set-cookie below there is no await until the account set is written: two
@@ -812,7 +812,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       // The other tabs' sign-ins are still outstanding: keep their ids, and drop only this one.
       const left = ids.filter((id) => id !== login.requestId);
       const pendingWith = (set: string | undefined) => left.length
-        ? cookie('wsfed_pending', sealed({ ids: left, ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })
+        ? cookie('wsfed_caep_nodejs_pending', sealed({ ids: left, ...(set ? { set } : {}) }), { maxAge: 600, sameSite: 'None' })
         : clearPending;
       // The set this sign-in started from, while it is live. Nothing else is merged into.
       const live = pending?.set && accountSets.has(pending.set) ? pending.set : undefined;
@@ -825,10 +825,10 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
         res.end();
         return;
       }
-      // A set cookie the reply can see (`aset` on a same-site POST; `wsfed_cleanup`, SameSite=None) that
+      // A set cookie the reply can see (`wsfed_caep_nodejs_sid` on a same-site POST; `wsfed_caep_nodejs_cleanup`, SameSite=None) that
       // names a live set other than the recorded one: planted, or changed by a sign-in started at the
       // same moment. It is neither joined nor replaced.
-      const seen = [cookies(req).aset, unseal<{ set: string }>(cookies(req).wsfed_cleanup)?.set];
+      const seen = [cookies(req).wsfed_caep_nodejs_sid, unseal<{ set: string }>(cookies(req).wsfed_caep_nodejs_cleanup)?.set];
       if (seen.some((x) => x && x !== live && accountSets.has(x))) {
         throw new Error('this browser\'s accounts changed while the sign-in was under way; start it again');
       }
@@ -865,8 +865,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       const maxAge = setMaxAge(setId);
       res.writeHead(303, { location: `/u/${account}/`, 'set-cookie': [
         pendingWith(setId),
-        cookie('aset', setId, { maxAge }),
-        cookie('wsfed_cleanup', sealed({ set: setId }), { path: replyPath(rp), maxAge, sameSite: 'None' }),
+        cookie('wsfed_caep_nodejs_sid', setId, { maxAge }),
+        cookie('wsfed_caep_nodejs_cleanup', sealed({ set: setId }), { path: replyPath(rp), maxAge, sameSite: 'None' }),
       ], 'cache-control': 'no-store' });
       res.end();
     } catch (err) {
@@ -929,7 +929,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       const rp = await relyingParty();
       location = rp.logout({ reply: new URL('/', rp.config.replyUrl).href });
     }
-    res.writeHead(303, { location, 'set-cookie': cookie('aset', '', { maxAge: 0 }), 'cache-control': 'no-store' });
+    res.writeHead(303, { location, 'set-cookie': cookie('wsfed_caep_nodejs_sid', '', { maxAge: 0 }), 'cache-control': 'no-store' });
     res.end();
     return;
   }
