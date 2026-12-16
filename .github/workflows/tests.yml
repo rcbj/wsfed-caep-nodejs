@@ -114,7 +114,7 @@ jobs:
           curl -sf "$BASE/FederationMetadata/2007-06/FederationMetadata.xml" | grep -q 'fed:ApplicationServiceType' || fail "the RP metadata is wrong"
           loc="$(curl -s -D - -o /dev/null "$BASE/login" | grep -i '^location:' | cut -d' ' -f2 | tr -d '\r')"
           echo "$loc" | grep -q '^https://idp.test/wsfed?wa=wsignin1.0&wtrealm=.*&wreply=.*&wctx=id%3D.*&wreq=' || fail "/login did not send a wsignin1.0 asking for SAML 2.0: $loc"
-          curl -s -D - -o /dev/null "$BASE/login" | grep -qi '^set-cookie: wsfed_pending=.*SameSite=None' || fail "no pending-request cookie"
+          curl -s -D - -o /dev/null "$BASE/login" | grep -qi '^set-cookie: wsfed_caep_nodejs_pending=.*SameSite=None' || fail "no pending-request cookie"
           [ "$(curl -s -o /dev/null -w '%{content_type}' "$BASE/wsfed?wa=wsignoutcleanup1.0")" = image/gif ] || fail "wsignoutcleanup1.0 is not answered with an image"
           echo "Smoke test passed."
 

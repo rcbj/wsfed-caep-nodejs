@@ -10,7 +10,7 @@ It is built and tested against [iya-sts](https://rcbj.github.io/iya-sts/ws-feder
 |---|---|
 | [`packages/wsfed-caep-nodejs`](packages/wsfed-caep-nodejs) | The library, published to npm as [`wsfed-caep-nodejs`](https://www.npmjs.com/package/wsfed-caep-nodejs). [`examples/node-http.mjs`](packages/wsfed-caep-nodejs/examples/node-http.mjs) is a complete relying party in plain JavaScript. |
 | [`demo`](demo) | A traditional server-rendered web application, run in one container. |
-| [`scripts/configure-iya-sts.ts`](scripts/configure-iya-sts.ts) | The install script. Registers the demo on a running iya-sts as a WS-Federation relying party, writes the iya-sts listener CA trust chain to the file `idpCa` names, and reads iya-sts's federation metadata back. |
+| [`scripts/configure-iya-sts.ts`](scripts/configure-iya-sts.ts) | The install script. Registers the demo on a running iya-sts as a WS-Federation relying party, writes the iya-sts listener CA trust chain to the file `idpCa` names, and reads iya-sts's federation metadata back. A call product mode marks gets a fresh `Iya-Transaction-ID` ([docs/configure.md](docs/configure.md#transaction-identifiers)). |
 
 ## Install
 
@@ -91,7 +91,7 @@ These are the relying party's own credentials, for its WS-Federation registratio
 | Fallback: the WS-Federation key pair at `/ssf/*` | The row above's key pair, presented when `ssf.clientCertificate` and `ssf.clientKey` are absent. | (as above) | (as above) | Mutual TLS at `/ssf/*`. | Only if an administrator trusts that self-signed certificate. The install script no longer sets this up. | (as above) |
 | Test user's password | The password of `wsfed-caep-nodejs-demo-user` (`--test-user`). | `WSFED_DEMO_USER_PASSWORD` when set; otherwise iya-sts generates one. | `generated/wsfed-caep-nodejs-demo-user.password` (0600), written only when iya-sts generated it. Only the path is printed. | Signing in at iya-sts's sign-in page. | It is iya-sts's directory entry. | Set `WSFED_DEMO_USER_PASSWORD` and run the install script again. |
 | `attr1` | The realm's custom attribute, value `abc123` on the test user. | The install script, whenever a test user exists. Defining it uses `admin:read admin:security`. | iya-sts's directory. | `GET /attribute-protected`. | The attribute policy and the user's entry. | Run the install script again. |
-| Session cookies | HMAC over `aset` (the account set) and `wsfed_pending` (the outstanding sign-in). | The demo, 32 random bytes, or `SESSION_SECRET`. | Memory only. | The browser's account set. | It doesn't. | Every restart, unless `SESSION_SECRET` is set. |
+| Session cookies | HMAC over `wsfed_caep_nodejs_sid` (the account set) and `wsfed_caep_nodejs_pending` (the outstanding sign-in). | The demo, 32 random bytes, or `SESSION_SECRET`. | Memory only. | The browser's account set. | It doesn't. | Every restart, unless `SESSION_SECRET` is set. |
 
 The live script makes its own users and passwords for each run and keeps them in memory. They reach containers as `-e NAME`.
 
