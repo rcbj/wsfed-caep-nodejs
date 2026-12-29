@@ -19,7 +19,7 @@ Everything on this page is on by default and needs nothing outside the process: 
 | `idleTimeout` | off (`DEFAULT_IDLE_TIMEOUT` is `0`) | opt-in: milliseconds |
 | `absoluteLifetime` | 30 days (`DEFAULT_ABSOLUTE_LIFETIME`) | milliseconds; `0` is off |
 | `lastUsedAt` write-back | at most once a minute, by compare-and-set | none |
-| Size bound | `MemorySessionStore` 100,000 rows, `MemoryReplayCache` 10,000 ids, checked at the insert | the constructor's `max` |
+| Size bound | `MemorySessionStore` 100,000 rows, the oldest evicted by insertion order in O(1) each without opening any entry; `MemoryReplayCache` 10,000 live ids, then refused; both checked at the insert | the constructor's `max` |
 | Ending sessions on Shared Signals | only when the application runs a `SignalsReceiver`; with none, nothing changes. The five `DEFAULT_ENDING_EVENTS`, as before | `endOn`; `MORE_ENDING_EVENTS` is opt-in |
 | Redaction of keys, entries and `ssfClientKey` | on | none |
 | Process hardening (core dumps, locked memory) | not done | none: see *Wiping and dumps* |
@@ -28,7 +28,7 @@ Everything on this page is on by default and needs nothing outside the process: 
 
 An entry is the envelope `{ "v": 1, "kid", "nonce", "ct" }`, serialised as JSON with base64url members. `ct` is the AES-256-GCM ciphertext of the entry with its 16-byte tag appended, from `node:crypto`, under a fresh 12-byte random nonce for every write. The additional authenticated data is the 4-byte big-endian length and the UTF-8 bytes of each of `iya-token-cache/v1`, the index's `namespace` (default `wsfed-caep-nodejs/sessions`), the hashed slot and the `kid`. An entry copied to another slot, another store or another key id does not open.
 
-An entry that does not open (tampered, moved, sealed under a key the provider does not hold, or a plain entry written before a key was configured) is treated as no session and deleted. It is never an error the application has to handle.
+An entry that is malformed or does not authenticate (tampered, moved to another slot, or a plain entry written before a key was configured) is treated as no session and deleted. An entry whose key is not to hand is a miss for that read and is KEPT: an unknown `kid` (during a rolling rotation another process may already hold the new key) or a provider that throws (a key service outage). Neither is ever an error the application has to handle.
 
 ## Key providers
 
@@ -61,7 +61,7 @@ const signals = new SignalsReceiver({ transmitter, tls, onEndSessions, sessionIn
 | `SessionStore` method | What it must do |
 |---|---|
 | `get(slot)` | The row, or undefined. |
-| `put(row)` | Insert or replace, with a version greater than any the slot had. |
+| `put(row)` | Insert or replace, with a version never given before for that slot, even after a delete (a sequence that never restarts, or a random generation mixed in), so a compare-and-set that read an old entry fails on its successor. |
 | `delete(slot, expectedVersion?)` | Remove, only while the version is `expectedVersion` when one is given. True when it removed the row. |
 | `find(field, hash)` | The rows whose `person`, `email` or `idpSession` column holds this hash. Index those three columns. |
 | `compareAndSet(slot, expectedVersion, next)` | Optional. Replace only while the version is `expectedVersion`, with a greater version. Without it the index reads, compares and writes: a concurrent writer can win a `lastUsedAt` update (harmless), and in a narrow race the write-back can put back a row a concurrent delete had just removed. Implement it for a store several processes share. |

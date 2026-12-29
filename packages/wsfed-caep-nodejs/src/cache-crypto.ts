@@ -154,20 +154,32 @@ export function seal(provider: CacheKeyProvider, namespace: string, slot: string
   return JSON.stringify({ v: 1, kid, nonce: nonce.toString('base64url'), ct: ct.toString('base64url') });
 }
 
-/** The plaintext, or undefined when the envelope is not one, names an unknown key, or does not authenticate. */
-export function open(provider: CacheKeyProvider, namespace: string, slot: string, data: string): string | undefined {
+/**
+ * What opening an envelope gave: the plaintext; `bad` (a malformed envelope, or one that does not
+ * authenticate: the entry is worthless and may be deleted); or `miss` (the key is not to hand: an id
+ * this provider does not know yet, during a rolling rotation another process may already hold it, or a
+ * provider that failed, a key service outage). A miss is no session for this read and keeps the entry.
+ */
+export type Opened = { text: string } | 'bad' | 'miss';
+
+export function open(provider: CacheKeyProvider, namespace: string, slot: string, data: string): Opened {
   let env: { v?: unknown; kid?: unknown; nonce?: unknown; ct?: unknown };
   try {
     env = JSON.parse(data);
   } catch {
-    return undefined;
+    return 'bad';
   }
-  if (!env || env.v !== 1 || typeof env.kid !== 'string' || typeof env.nonce !== 'string' || typeof env.ct !== 'string') return undefined;
-  const key = provider.byId(env.kid);
-  if (!key) return undefined;
+  if (!env || env.v !== 1 || typeof env.kid !== 'string' || typeof env.nonce !== 'string' || typeof env.ct !== 'string') return 'bad';
   const nonce = Buffer.from(env.nonce, 'base64url');
   const ct = Buffer.from(env.ct, 'base64url');
-  if (nonce.length !== 12 || ct.length < 16) return undefined;
+  if (nonce.length !== 12 || ct.length < 16) return 'bad';
+  let key: Buffer | undefined;
+  try {
+    key = provider.byId(env.kid);
+  } catch {
+    return 'miss';
+  }
+  if (!key) return 'miss';
   try {
     const decipher = createDecipheriv('aes-256-gcm', key, nonce);
     decipher.setAAD(aad(namespace, slot, env.kid));
@@ -175,9 +187,9 @@ export function open(provider: CacheKeyProvider, namespace: string, slot: string
     const clear = Buffer.concat([decipher.update(ct.subarray(0, ct.length - 16)), decipher.final()]);
     const text = clear.toString('utf8');
     clear.fill(0);
-    return text;
+    return { text };
   } catch {
-    return undefined;
+    return 'bad';
   }
 }
 

@@ -6,6 +6,7 @@
 // subject, a session by the identity provider's session id (the assertion's SessionIndex) — and this is the
 // table that turns that into the application's sessions to end.
 
+import { randomBytes } from 'node:crypto';
 import { open, RandomCacheKeyProvider, redacted, seal, slotKey, type CacheKeyProvider } from '../cache-crypto.ts';
 import type { WsFedLogin } from '../token.ts';
 
@@ -68,7 +69,11 @@ export type SessionRowInput = Omit<SessionRow, 'version'>;
  */
 export interface SessionStore {
   get(slot: string): SessionRow | undefined | Promise<SessionRow | undefined>;
-  /** Inserts or replaces the row, with a version greater than any the slot had. */
+  /**
+   * Inserts or replaces the row, with a version never given before for that slot, even after a delete
+   * (a sequence, or a random generation mixed into it), so a compare-and-set that read an old entry
+   * fails on its successor.
+   */
   put(row: SessionRowInput): void | Promise<void>;
   /** Removes the row (only while its version is `expectedVersion`, when that is given). True when it removed it. */
   delete(slot: string, expectedVersion?: number): boolean | Promise<boolean>;
@@ -82,8 +87,8 @@ export interface SessionStore {
 }
 
 /**
- * The built-in store: one process's memory, at most `max` rows. At an insert that would pass the bound,
- * rows past their `notAfter` go first, then the oldest. It makes its own random cache key when it is
+ * The built-in store: one process's memory, at most `max` rows. An insert that would pass the bound
+ * evicts the oldest rows, by insertion order, in O(1) each, reading no entry. It makes its own random cache key when it is
  * built, so several `MemorySessionIndex` instances over one store share it without configuration.
  */
 export class MemorySessionStore implements SessionStore {
@@ -91,7 +96,12 @@ export class MemorySessionStore implements SessionStore {
   readonly #by: Record<SessionField, Map<string, Set<string>>> = { person: new Map(), email: new Map(), idpSession: new Map() };
   readonly #max: number;
   readonly #key = new RandomCacheKeyProvider();
-  #version = 0;
+  /**
+   * One sequence for every write, starting at a random point, so a version is never given twice: not
+   * after a delete (a compare-and-set that read the old entry cannot land on its successor), and not by
+   * another store instance.
+   */
+  #version = randomBytes(4).readUInt32BE() * 2 ** 20;
 
   constructor(max = 100_000) {
     this.#max = max;
@@ -113,9 +123,7 @@ export class MemorySessionStore implements SessionStore {
   }
 
   put(row: SessionRowInput): void {
-    if (this.#rows.size >= this.#max && !this.#rows.has(row.slot)) {
-      const now = Date.now();
-      for (const [k, v] of this.#rows) if (v.notAfter !== undefined && v.notAfter <= now) this.#drop(k);
+    if (!this.#rows.has(row.slot)) {
       while (this.#rows.size >= this.#max) this.#drop(this.#rows.keys().next().value!);
     }
     this.#drop(row.slot);
@@ -253,9 +261,14 @@ class IndexCore {
     };
   }
 
-  /** The live entry in a row, or undefined (and the row deleted) when it does not open or has ended. */
+  /**
+   * The live entry in a row, or undefined: the row is deleted when it is worthless (malformed, does not
+   * authenticate, or has ended), and kept on a miss (its key is not to hand for this read).
+   */
   #read(row: SessionRow, now: number, drop = true): Entry | undefined {
-    const e = this.#decode(row);
+    const d = this.#decode(row);
+    if (d === 'miss') return undefined;
+    const e = d === 'bad' ? undefined : d;
     const live = e && !(e.expiresAt !== undefined && e.expiresAt <= now)
       && !(this.#absolute && e.createdAt + this.#absolute <= now)
       && !(this.#idle && e.lastUsedAt + this.#idle <= now);
@@ -264,17 +277,21 @@ class IndexCore {
     return undefined;
   }
 
-  #decode(row: SessionRow): Entry | undefined {
-    const text = this.#key ? open(this.#key, this.#ns, row.slot, row.data) : row.data;
-    if (text === undefined) return undefined;
+  #decode(row: SessionRow): Entry | 'bad' | 'miss' {
+    let text = row.data;
+    if (this.#key) {
+      const opened = open(this.#key, this.#ns, row.slot, row.data);
+      if (opened === 'bad' || opened === 'miss') return opened;
+      text = opened.text;
+    }
     let e: Partial<Entry> & { v?: unknown; ct?: unknown };
     try {
       e = JSON.parse(text);
     } catch {
-      return undefined;
+      return 'bad';
     }
-    if (!e || typeof e.localId !== 'string' || typeof e.createdAt !== 'number' || typeof e.lastUsedAt !== 'number') return undefined;
-    if (this.#slot(e.localId) !== row.slot) return undefined;
+    if (!e || typeof e.localId !== 'string' || typeof e.createdAt !== 'number' || typeof e.lastUsedAt !== 'number') return 'bad';
+    if (this.#slot(e.localId) !== row.slot) return 'bad';
     return e as Entry;
   }
 

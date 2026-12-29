@@ -15,6 +15,7 @@ import {
   StoredSessionIndex, resolveConfig, type ReplayCache, type SessionField, type SessionRow, type SessionRowInput,
   type SessionStore, type TrackedSession,
 } from '../src/index.ts';
+import { slotKey } from '../src/cache-crypto.ts';
 import { REALM, REPLY, RP_CERT, RP_KEY, idpMetadata, wresult } from './stub-idp.ts';
 
 const quiet = { warn() {} };
@@ -184,19 +185,84 @@ describe('token cache: sealed entries and hashed slots', () => {
     assert.equal(a.has('local-s'), false);
   });
 
-  it('keeps the size bound at the insert: ended entries go first, then the oldest', () => {
+  it('keeps the size bound at the insert: the oldest go, in insertion order, and eviction reads no entry (C5)', () => {
+    let opened = 0;
+    const inner = new RandomCacheKeyProvider();
+    const counting = { current: () => inner.current(), indexKey: () => inner.indexKey(), byId: (kid: string) => { opened += 1; return inner.byId(kid); } };
     const store = new MemorySessionStore(3);
-    const index = new MemorySessionIndex({ store });
-    index.add(session('1', { expiresAt: new Date(Date.now() - 1) }));
-    index.add(session('2'));
-    index.add(session('3'));
-    index.add(session('4'));
+    const index = new MemorySessionIndex({ store, cacheKeyProvider: counting });
+    for (let i = 1; i <= 500; i++) index.add(session(String(i)));
+    assert.equal(opened, 0, 'no entry was opened to evict');
     assert.equal(store.size, 3);
-    assert.equal(index.has('local-2'), true);
-    index.add(session('5'));
-    assert.equal(store.size, 3);
-    assert.equal(index.has('local-2'), false, 'the oldest went');
-    assert.equal(index.has('local-5'), true);
+    assert.equal(index.has('local-497'), false, 'the oldest went');
+    assert.equal(index.has('local-498'), true);
+    assert.equal(index.has('local-500'), true);
+  });
+
+  it('a key provider that fails keeps the entry: that read is a miss, the next one finds it (C1)', async () => {
+    const store = new TableStore();
+    const real = new StaticCacheKeyProvider({ k1: key() }, 'k1', key());
+    let fail = 1;
+    const flaky = {
+      current: () => real.current(), indexKey: () => real.indexKey(),
+      byId: (kid: string) => { if (fail-- > 0) throw new Error('key service unavailable'); return real.byId(kid); },
+    };
+    const index = new StoredSessionIndex({ store, cacheKeyProvider: flaky });
+    await index.add(session('k'));
+    assert.equal(await index.has('local-k'), false, 'a miss while the key service is down');
+    assert.equal(store.rows.size, 1, 'kept');
+    assert.equal(await index.has('local-k'), true);
+    fail = 1;
+    assert.deepEqual(await index.byPerson('urn:uuid:person-k'), []);
+    assert.deepEqual(await index.byPerson('urn:uuid:person-k'), ['local-k']);
+  });
+
+  it('an unknown kid keeps the entry, during a rolling rotation (C2)', async () => {
+    const store = new TableStore();
+    const k1 = key();
+    const k2 = key();
+    const ik = key();
+    const a = new StoredSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2 }, 'k2', ik) });
+    const b = new StoredSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) });
+    await a.add(session('rot'));
+    assert.equal(await b.has('local-rot'), false, 'B does not know k2 yet');
+    assert.deepEqual(await b.byPerson('urn:uuid:person-rot'), []);
+    assert.equal(store.rows.size, 1, 'the entry survives');
+    assert.equal(await a.has('local-rot'), true, 'A still reads it');
+  });
+
+  it('a compare-and-set that read an entry before a delete and re-create fails on the new one (C3)', () => {
+    for (const store of [new MemorySessionStore(), new MemorySessionStore()]) {
+      const index = new MemorySessionIndex({ store });
+      const slot = slotKey(store.defaultKeyProvider, 'wsfed-caep-nodejs/sessions\u0000session\u0000local-v');
+      index.add(session('v', { person: 'urn:uuid:old' }));
+      const read = store.get(slot)!;
+      assert.equal(index.take('local-v')?.person, 'urn:uuid:old', 'signed out');
+      index.add(session('v', { person: 'urn:uuid:new' }));
+      const fresh = store.get(slot)!;
+      assert.notEqual(fresh.version, read.version);
+      assert.equal(store.compareAndSet(slot, read.version, { ...read }), false, 'the stale write-back fails');
+      assert.deepEqual(store.get(slot), fresh, 'the new entry is untouched');
+      assert.deepEqual(index.byPerson('urn:uuid:new'), ['local-v']);
+    }
+    const versions = [new MemorySessionStore(), new MemorySessionStore()].map((st) => {
+      st.put({ slot: 's', data: '{}' });
+      return st.get('s')!.version;
+    });
+    assert.notEqual(versions[0], versions[1], 'each store starts its sequence at a random point');
+  });
+
+  it('two relying parties over one MemoryReplayCache, and two indexes over one MemorySessionStore, share its key (C4)', async () => {
+    const cache = new MemoryReplayCache();
+    const config = { realm: REALM, replyUrl: REPLY, privateKey: RP_KEY, certificate: RP_CERT, idpMetadata: idpMetadata(), allowUnsolicited: true };
+    const one = await RelyingParty.create(config, { replayCache: cache });
+    const two = await RelyingParty.create(config, { replayCache: cache });
+    const result = wresult();
+    await one.handleReply({ method: 'POST', url: '/wsfed', body: { wa: 'wsignin1.0', wresult: result } }, {});
+    await assert.rejects(two.handleReply({ method: 'POST', url: '/wsfed', body: { wa: 'wsignin1.0', wresult: result } }, {}), /accepted before/);
+    const store = new MemorySessionStore();
+    new MemorySessionIndex({ store }).add(session('c4'));
+    assert.equal(new MemorySessionIndex({ store }).has('local-c4'), true);
   });
 });
 
