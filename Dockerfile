@@ -5,7 +5,7 @@
 # `docker build --target test` runs the suite in the Node image. That stage is not a parent of the
 # demo image, so `docker build .` and `docker compose build` do not run it.
 # The demo image compiles the library, then keeps the compiled library, its runtime dependencies
-# (xml-crypto and @xmldom/xmldom, and iya-pep, the optional peer the demo's package.json pins to a commit),
+# (jose, xml-crypto, xml-encryption and @xmldom/xmldom, and iya-pep, the optional peer the demo's package.json pins to a commit),
 # the demo (Node runs server.ts as it is), and the sources `node scripts/configure-iya-sts.ts` needs.
 # The iya-sts listener CA trust chain IS in the image: idpCa's file, demo/generated/idp-ca.pem, which
 # the install script (scripts/configure-iya-sts.ts) wrote before the build. The key pair and both
