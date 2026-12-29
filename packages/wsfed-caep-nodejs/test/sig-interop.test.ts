@@ -122,6 +122,54 @@ describe('iya-sts signature interop vectors (JWS)', () => {
     await assert.rejects(verifyCompactJws(`${h}.${p}.${s}=`, v.jwks.keys), /not base64url/);
   });
 
+  it('decodes base64url segments and key members strictly, on both providers', async () => {
+    const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    // The other character with the same decoded octets: it differs only in the unused trailing bits.
+    const twist = (value: string) => {
+      assert.notEqual(value.length % 4, 0, 'a value with unused trailing bits');
+      const twisted = `${value.slice(0, -1)}${A[A.indexOf(value.at(-1)!) ^ 1]}`;
+      assert.deepEqual(Buffer.from(twisted, 'base64url'), Buffer.from(value, 'base64url'));
+      return twisted;
+    };
+    /** A header or payload whose base64url has unused trailing bits (its JSON is not a multiple of 3 octets). */
+    const segment = (value: Record<string, unknown>) => {
+      for (let pad = ''; ; pad += 'x') {
+        const out = b64({ ...value, ...(pad ? { pad } : {}) });
+        if (out.length % 4 !== 0) return out;
+      }
+    };
+    const cases = [
+      { alg: 'ES256', curve: 'P-256', provider: 'standard' },
+      { alg: 'ES256K', curve: 'secp256k1', provider: 'iya' },
+    ];
+    for (const c of cases) {
+      const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: c.curve });
+      const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'strict', use: 'sig' } as Jwk;
+      const h = segment({ alg: c.alg, kid: 'strict', typ: 'secevent+jwt' });
+      const p = segment({ a: 1 });
+      const s = sign('sha256', Buffer.from(`${h}.${p}`), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+      assert.equal((await verifyCompactJws(`${h}.${p}.${s}`, [jwk])).provider, c.provider);
+      await assert.rejects(verifyCompactJws(`${h}.${p}.${twist(s)}`, [jwk]), /signature is not canonical base64url/, c.alg);
+      await assert.rejects(verifyCompactJws(`${twist(h)}.${p}.${s}`, [jwk]), /header is not canonical base64url/, c.alg);
+      await assert.rejects(verifyCompactJws(`${h}.${twist(p)}.${s}`, [jwk]), /payload is not canonical base64url/, c.alg);
+      for (const member of ['x', 'y'] as const) {
+        const value = String(jwk[member]);
+        if (value.length % 4 === 0) continue;
+        await assert.rejects(verifyCompactJws(`${h}.${p}.${s}`, [{ ...jwk, [member]: twist(value) }]), new RegExp(`${member} member is not canonical base64url`), c.alg);
+      }
+      await assert.rejects(verifyCompactJws(`${h}.${p}.${s}`, [{ ...jwk, x: `${String(jwk.x)}=` }]), /x member is not canonical base64url/, c.alg);
+    }
+    // An RSA modulus and an AKP public key, on the standard provider; an AKP key on the iya provider.
+    for (const name of ['RS256.json', 'ML-DSA-44.json', 'SLH-DSA-SHA2-128s.json']) {
+      const v = vectors.find((x) => x.file.endsWith(`/${name}`))!;
+      const key = v.jwks.keys[0]!;
+      const member = key.kty === 'RSA' ? 'n' : 'pub';
+      const value = String(key[member]);
+      const bad = value.length % 4 === 0 ? `${value}=` : twist(value);
+      await assert.rejects(verifyCompactJws(v.token, [{ ...key, [member]: bad }]), new RegExp(`${member} member is not canonical base64url`), name);
+    }
+  });
+
   it('lists no algorithm the vectors do not prove', async () => {
     const proven = new Set<string>();
     for (const v of signed.filter((x) => x.expect === 'valid')) {

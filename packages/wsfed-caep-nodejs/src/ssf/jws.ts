@@ -6,7 +6,8 @@
 // from the token, and the key's type must fit the algorithm (an EC key on another curve, an OKP key whose
 // crv the algorithm does not use, or an AKP key bound to another algorithm is not a candidate); RSA keys
 // under 2048 bits are refused; `none`, the HMAC algorithms and a header with `crit` are refused; base64url
-// must be strict. Then the algorithm table (src/crypto/algorithms.ts) names the provider of the row:
+// is decoded strictly, in every segment and in every key member (n, e, x, y, pub), for both providers.
+// Then the algorithm table (src/crypto/algorithms.ts) names the provider of the row:
 // jose for RS/PS/ES256-512, EdDSA on Ed25519, Ed25519 and ML-DSA; this library's own code
 // (src/crypto/iya/jws.ts) for ES256K, EdDSA on Ed448, SLH-DSA and the composites. jose has no extension
 // point for an algorithm, so the dispatch is here, on the protected header's `alg`, before jose is asked.
@@ -68,6 +69,21 @@ function fits(jwk: Jwk, alg: string, rule: Rule): boolean {
   }
 }
 
+/** The JWK members that are base64url (RFC 7518 section 6, RFC 8037, RFC 9964): each must be strict too. */
+const KEY_MEMBERS = ['n', 'e', 'x', 'y', 'pub'] as const;
+
+/** Refuses a key whose base64url members are not strict, before any provider reads them. */
+function checkKeyMembers(jwk: Jwk): void {
+  for (const member of KEY_MEMBERS) {
+    const value = jwk[member];
+    if (value === undefined) continue;
+    if (typeof value !== 'string') throw new Error(`the key's ${member} member is not a string`);
+    if (!/^[A-Za-z0-9_-]*$/.test(value) || Buffer.from(value, 'base64url').toString('base64url') !== value) {
+      throw new Error(`the key's ${member} member is not canonical base64url`);
+    }
+  }
+}
+
 /** The bit length of an RSA JWK's modulus, read from `n`. */
 function modulusBits(jwk: Jwk): number {
   const n = Buffer.from(typeof jwk.n === 'string' ? jwk.n : '', 'base64url');
@@ -125,6 +141,7 @@ export async function verifyCompactJws(token: string, keys: readonly Jwk[]): Pro
   let unusable: unknown;
   for (const jwk of candidates) {
     try {
+      checkKeyMembers(jwk);
       if (rule.kty === 'RSA') {
         const bits = modulusBits(jwk);
         if (bits < 2048) throw new Error(`the RSA key is ${bits} bits; at least 2048 are required`);
