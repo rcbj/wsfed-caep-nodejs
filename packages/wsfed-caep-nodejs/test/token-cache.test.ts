@@ -96,7 +96,7 @@ describe('token cache: sealed entries and hashed slots', () => {
     assert.equal(nonces.size, 50);
   });
 
-  it('treats a tampered, moved, unknown-key or legacy plaintext entry as no session, and deletes it', async () => {
+  it('treats a tampered, moved or legacy plaintext entry as no session and deletes it; an unknown-key entry is no session and is kept', async () => {
     const store = new TableStore();
     const provider = new StaticCacheKeyProvider({ k1: key() }, 'k1', key());
     const index = new StoredSessionIndex({ store, cacheKeyProvider: provider });
@@ -123,6 +123,7 @@ describe('token cache: sealed entries and hashed slots', () => {
     // Unknown key: another provider cannot read it.
     const stranger = new StoredSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k9: key() }, 'k9', provider.indexKey()) });
     assert.equal(await stranger.has('local-m'), false);
+    assert.equal(store.rows.size, 1, 'kept for the process that holds its key');
   });
 
   it('reads an entry by its kid after a rotation, and writes new entries under the current key', async () => {

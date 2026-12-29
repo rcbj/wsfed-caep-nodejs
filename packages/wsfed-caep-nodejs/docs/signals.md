@@ -28,7 +28,7 @@ await signals.start();
 - **Handlers run after the SET is verified**: signature, `iss`, `aud`, `typ`, `jti`. A handler never sees a forged or misaddressed event.
 - **A handler may be async.** The receiver awaits it before handling the next event, and acknowledges the SET only after every handler has run.
 - **A handler that throws is logged, and the SET is still acknowledged.** The SET was valid; the failure is the application's. So make a handler that must not lose an event durable itself (write it to a queue or table first).
-- **Ending sessions is not a handler's job.** For the types in `endOn`, the receiver calls `onEndSessions(localIds, event)` first, then the handlers, with `event.ended` true. A handler reads `event.sessions` to learn which local sessions the event named.
+- **Ending sessions is not a handler's job.** For the types in `endOn`, the receiver removes the sessions from its index, calls `onEndSessions(localIds, event)`, then the handlers, with `event.ended` true (false when `onEndSessions` threw; the SET is still acknowledged). A handler reads `event.sessions` to learn which local sessions the event named.
 
 ### What a handler receives
 

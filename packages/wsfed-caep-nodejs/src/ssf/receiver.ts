@@ -37,7 +37,7 @@ import { pemThumbprint, POLICIES_CHANGED_EVENT, wantsEvents, type EventStreamSta
 import type { WsFedLogin } from '../token.ts';
 import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
-import { MemorySessionIndex, trackedFrom, type SessionIndex, type TrackedSession } from './session-index.ts';
+import { MemorySessionIndex, trackedFrom, type SessionField, type SessionIndex, type SessionLookup, type TrackedSession } from './session-index.ts';
 
 /**
  * `s` without its trailing slashes. A loop, not `replace(/\/+$/, '')`: that regex is retried at every
@@ -54,13 +54,42 @@ const POLL_METHOD = 'urn:ietf:rfc:8936';
 const MAX_HELD = 10_000;
 /** How many applied SET ids a receiver remembers, to apply a redelivered one once. */
 const MAX_APPLIED = 10_000;
+/** How many SETs left for redelivery a receiver remembers the first failure of. */
+const MAX_FAILING = 10_000;
+/** How long a SET whose sessions could not be ended is left for redelivery: 15 minutes. */
+export const DEFAULT_RETRY_WINDOW_MS = 900_000;
+/** How many events past that window the receiver keeps, to apply again at every poll. */
+export const DEFAULT_RETRY_LIST_SIZE = 10_000;
+const LEFT_FOR_REDELIVERY = 'ssf: a SET was left for redelivery: the session index could not be read or changed';
+const REFUSED_FOR_RETRY = 'the session index could not be read or changed';
+const RETRY_LIST_FULL = 'ssf: the retry list is full; the oldest events on it are dropped, and the sessions they name are not ended';
+const CALLBACK_FAILED = 'ssf: onEndSessions threw; the sessions were removed from the session index and the SET is acknowledged';
 
 /** The session index failed while acting on a valid SET: leave the SET for redelivery. */
 class Redeliver extends Error {
+  /** The SET's events not yet applied, when the error leaves `#handle`. */
+  remaining: RetryItem[] = [];
+
   constructor(message: string) {
     super(message);
     this.name = 'Redeliver';
   }
+}
+
+/** One event of a verified SET, kept to be applied again. */
+interface RetryItem {
+  jti: string;
+  type: string;
+  payload: Record<string, unknown>;
+  subject: SubjectRef;
+  iat?: number | undefined;
+  txn?: string | undefined;
+  /**
+   * Set when the event goes on the retry list: only sessions created at or before this (milliseconds;
+   * the end of the SET's `iat` second, or the SET's first failure when it has no `iat`) are ended when
+   * it is applied again, so a later sign-in is never ended by an old event.
+   */
+  createdBy?: number | undefined;
 }
 
 /**
@@ -110,7 +139,10 @@ export interface SignalsReceiverOptions {
    * `MORE_ENDING_EVENTS` (credential-change, token-claims-change, identifier-changed) is opt-in.
    */
   endOn?: readonly string[];
-  /** Called with the local sessions an event ends. End them in the application's session store. */
+  /**
+   * Called with the local sessions an event ends, after the receiver removed them from its index. End
+   * them in the application's session store. One that throws is logged, and the SET still acknowledged.
+   */
   onEndSessions: (localIds: string[], event: SignalEvent) => void | Promise<void>;
   /** The session index; default a `MemorySessionIndex` (one process's memory, sealed under a random key). */
   sessionIndex?: SessionIndex;
@@ -132,6 +164,17 @@ export interface SignalsReceiverOptions {
   addSubjects?: boolean;
   /** The relying party's embedded PEP. Undefined when there is none. */
   pep?: PolicyPep;
+  /**
+   * How long a valid SET whose sessions could not be ended (the session index's store or key failed)
+   * is left unacknowledged for the transmitter to deliver again, from its first failure, in
+   * milliseconds. Past it the SET is reported in `setErrs` and its events go on the retry list, which
+   * is applied again at the start of every poll. Default 15 minutes.
+   */
+  retryWindowMs?: number;
+  /** At most this many events on the retry list; when full the oldest is dropped (and logged). Default 10,000. */
+  retryListSize?: number;
+  /** The clock for `retryWindowMs`, in milliseconds. Default `Date.now`. */
+  now?: () => number;
 }
 
 /** What Add Subject and Remove Subject have done since the receiver was made. */
@@ -161,7 +204,19 @@ interface StreamConfig {
 }
 
 export class SignalsReceiver {
-  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects'>> & SignalsReceiverOptions;
+  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects' | 'retryWindowMs' | 'retryListSize' | 'now'>> & SignalsReceiverOptions;
+  readonly #retryWindow: number;
+  readonly #retryListSize: number;
+  readonly #now: () => number;
+  /**
+   * The SETs left for redelivery, by jti, oldest first: when each first failed, and which of its event
+   * types have been applied (a redelivery does not apply them, or run their handlers, again).
+   */
+  readonly #failing = new Map<string, { first: number; done: Set<string> }>();
+  /** Events past the retry window, applied again at the start of every poll; oldest first. */
+  #retry: RetryItem[] = [];
+  /** A run of drops from the full retry list has been logged; ends when the list has room. */
+  #retryDropping = false;
   readonly #index: SessionIndex;
   readonly #addSubjects: boolean;
   /** The PEP whose policy events this stream carries. Undefined unless it wants them. */
@@ -233,6 +288,9 @@ export class SignalsReceiver {
       transmitter: trimTrailingSlashes(options.transmitter),
     } as never;
     this.#index = this.#o.sessionIndex;
+    this.#retryWindow = count(options.retryWindowMs, DEFAULT_RETRY_WINDOW_MS, 'retryWindowMs', 0);
+    this.#retryListSize = count(options.retryListSize, DEFAULT_RETRY_LIST_SIZE, 'retryListSize', 1);
+    this.#now = options.now ?? Date.now;
     this.#addSubjects = options.addSubjects !== false;
     this.#pep = kept;
   }
@@ -467,6 +525,7 @@ export class SignalsReceiver {
   }
 
   async #pollBody(): Promise<boolean> {
+    await this.#applyRetryList();
     const url = this.#stream!.delivery!.endpoint_url!;
     const ack = this.#ack.splice(0);
     const setErrs = this.#errs;
@@ -489,11 +548,12 @@ export class SignalsReceiver {
         this.#ack.push(jti);
       } catch (err) {
         // The SET is valid, and the session index could not be read or changed (its store failed,
-        // its key provider failed, or a row is under a key this process does not hold). Neither
-        // acknowledged nor reported, so the transmitter delivers it again: reporting it would make the
-        // transmitter drop a revocation (RFC 8936 section 2.4).
+        // its key provider failed, or a row is under a key this process does not hold). Never
+        // acknowledged. Within the retry window it is not reported either, so the transmitter delivers
+        // it again: reporting it would make the transmitter drop a revocation (RFC 8936 section 2.4).
+        // Past the window it is reported, and its events are kept here and applied at every poll.
         if (err instanceof Redeliver) {
-          this.#o.log.warn(`ssf: SET ${jti} left for redelivery: ${err.message}`);
+          this.#leftForRedelivery(jti, err.remaining);
           continue;
         }
         // RFC 8936 section 2.4: a SET the receiver could not accept is reported, not acknowledged.
@@ -524,55 +584,175 @@ export class SignalsReceiver {
     const events = payload.events as Record<string, Record<string, unknown>> | undefined;
     if (!events || typeof events !== 'object' || !Object.keys(events).length) throw new WsFedError('validation', 'the SET carries no events');
 
-    // A redelivery of a SET already applied here: acknowledged again, applied once.
-    if (this.#applied.has(jti)) return;
-    for (const [type, body] of Object.entries(events)) {
-      const subject = subjectOf(payload.sub_id ?? (body as Record<string, unknown>)?.subject, this.#config!.issuer);
-      const sessions = await indexStep(() => this.#sessionsFor(type, subject));
-      const ends = this.#o.endOn.includes(type) && sessions.length > 0;
-      const event: SignalEvent = {
-        type, payload: body ?? {}, subject, jti, sessions, ended: ends,
-        iat: typeof payload.iat === 'number' ? payload.iat : undefined,
-        txn: typeof payload.txn === 'string' ? payload.txn : undefined,
-      };
-      if (ends) {
-        try {
-          await this.#o.onEndSessions(sessions, event);
-        } catch (err) {
-          // The SET was valid; the application failed to end its sessions. Logged loudly and still
-          // acknowledged, for the reason above, and the sessions stay in the index so a later account
-          // event can still find them.
-          this.#o.log.error(`ssf: onEndSessions threw for ${type} (SET ${jti} is still acknowledged): ${(err as Error).message}`);
-          event.ended = false;
+    // A redelivery of a SET already applied here, or whose events are on the retry list: acknowledged
+    // again, applied once.
+    if (this.#applied.has(jti) || this.#retry.some((item) => item.jti === jti)) return;
+    const items: RetryItem[] = Object.entries(events).map(([type, body]) => ({
+      jti, type, payload: body ?? {},
+      subject: subjectOf(payload.sub_id ?? (body as Record<string, unknown>)?.subject, this.#config!.issuer),
+      iat: typeof payload.iat === 'number' ? payload.iat : undefined,
+      txn: typeof payload.txn === 'string' ? payload.txn : undefined,
+    }));
+    const done = this.#failing.get(jti)?.done ?? new Set<string>();
+    for (const item of items) {
+      if (done.has(item.type)) continue;
+      try {
+        await this.#apply(item);
+      } catch (err) {
+        if (err instanceof Redeliver) {
+          err.remaining = items.filter((i) => !done.has(i.type));
+          this.#remember(jti, done);
         }
-        if (event.ended) for (const id of sessions) await indexStep(() => this.#forget(id));
+        throw err;
       }
-      // A handler's failure is the APPLICATION's, not the SET's: it is logged, the other handlers still
-      // run, and the SET is still acknowledged. Reporting it in setErrs would tell the transmitter a valid
-      // SET was invalid, and the transmitter drops what it is told is invalid.
-      for (const h of [...(this.#handlers.get(type) ?? []), ...(this.#handlers.get('*') ?? [])]) {
+      done.add(item.type);
+    }
+    this.#failing.delete(jti);
+    this.#markApplied(jti);
+  }
+
+  /**
+   * Applies one event: removes the sessions it names from the index and then tells the application,
+   * when its type is in `endOn`, then runs its handlers. Throws `Redeliver` when the session index could
+   * not be read or changed; the sessions it could read and remove are still handed to the application
+   * first, and its handlers run only once every session it names was removed.
+   */
+  async #apply(item: RetryItem): Promise<void> {
+    const { type, subject, jti } = item;
+    const found = await indexStep(() => this.#sessionsFor(type, subject, item.createdBy));
+    const ends = this.#o.endOn.includes(type) && found.ids.length > 0;
+    let sessions = found.ids;
+    let failed: Redeliver | undefined;
+    if (ends) {
+      // The library's own removals first: the application's callback cannot leave a session the event
+      // ended in the index, and a removal that fails leaves the event for redelivery.
+      const removed: string[] = [];
+      for (const id of found.ids) {
         try {
-          await h(event);
+          await indexStep(() => this.#forget(id));
+          removed.push(id);
         } catch (err) {
-          this.#o.log.error(`ssf: a handler for ${type} threw (SET ${jti} is still acknowledged): ${(err as Error).message}`);
+          if (!(err instanceof Redeliver)) throw err;
+          failed = err;
         }
+      }
+      sessions = removed;
+    }
+    const event: SignalEvent = {
+      type, payload: item.payload, subject, jti, sessions, ended: ends && sessions.length > 0, iat: item.iat, txn: item.txn,
+    };
+    if (event.ended) {
+      try {
+        await this.#o.onEndSessions(sessions, event);
+      } catch {
+        // The SET was valid and the index no longer holds these sessions; the APPLICATION failed to end
+        // its own. Logged, and the SET still acknowledged: reporting it would tell the transmitter a
+        // valid SET was invalid, and redelivering it would find nothing left to end.
+        this.#o.log.error(CALLBACK_FAILED);
+        event.ended = false;
       }
     }
+    if (failed) throw failed;
+    // A row this process could not open matched: the sessions it could read are ended, and the event is
+    // left for redelivery so that the rest are too.
+    if (found.missed) throw new Redeliver('the session index\'s key is not to hand');
+    // A handler's failure is the APPLICATION's, not the SET's: it is logged, the other handlers still
+    // run, and the SET is still acknowledged. Reporting it in setErrs would tell the transmitter a valid
+    // SET was invalid, and the transmitter drops what it is told is invalid.
+    for (const h of [...(this.#handlers.get(type) ?? []), ...(this.#handlers.get('*') ?? [])]) {
+      try {
+        await h(event);
+      } catch (err) {
+        this.#o.log.error(`ssf: a handler for ${type} threw (SET ${jti} is still acknowledged): ${(err as Error).message}`);
+      }
+    }
+  }
+
+  #markApplied(jti: string): void {
     if (this.#applied.size >= MAX_APPLIED) this.#applied.delete(this.#applied.values().next().value!);
     this.#applied.add(jti);
+  }
+
+  /** Records a SET's first failure (once, with one fixed log line) and the event types already applied. */
+  #remember(jti: string, done: Set<string>): void {
+    const known = this.#failing.get(jti);
+    if (known) {
+      known.done = done;
+      return;
+    }
+    if (this.#failing.size >= MAX_FAILING) this.#failing.delete(this.#failing.keys().next().value!);
+    this.#failing.set(jti, { first: this.#now(), done });
+    this.#o.log.warn(LEFT_FOR_REDELIVERY);
+  }
+
+  /**
+   * A valid SET whose sessions could not all be ended: never acknowledged. Within the retry window of
+   * its first failure it is not reported either, and the transmitter delivers it again. Past the window
+   * it is reported in `setErrs` and its remaining events go on the retry list.
+   */
+  #leftForRedelivery(jti: string, remaining: RetryItem[]): void {
+    const failing = this.#failing.get(jti);
+    const first = failing?.first ?? this.#now();
+    if (this.#now() - first < this.#retryWindow) return;
+    this.#failing.delete(jti);
+    this.#errs[jti] = { err: 'invalid_request', description: REFUSED_FOR_RETRY };
+    for (const listed of remaining) {
+      const item = { ...listed, createdBy: listed.iat === undefined ? first : (listed.iat + 1) * 1000 - 1 };
+      if (this.#retry.length >= this.#retryListSize) {
+        this.#retry.shift();
+        if (!this.#retryDropping) this.#o.log.error(RETRY_LIST_FULL);
+        this.#retryDropping = true;
+      }
+      this.#retry.push(item);
+    }
+  }
+
+  /** Applies every event on the retry list again; one that succeeds leaves it. */
+  async #applyRetryList(): Promise<void> {
+    if (!this.#retry.length) return;
+    for (const item of [...this.#retry]) {
+      try {
+        await this.#apply(item);
+      } catch (err) {
+        if (!(err instanceof Redeliver)) this.#o.log.error(`ssf: applying a listed event again failed: ${(err as Error).message}`);
+        continue;
+      }
+      this.#retry = this.#retry.filter((i) => i !== item);
+      if (!this.#retry.some((i) => i.jti === item.jti)) this.#markApplied(item.jti);
+    }
+    if (this.#retry.length < this.#retryListSize) this.#retryDropping = false;
+  }
+
+  /** The events on the retry list, applied again at every poll. */
+  get retryListLength(): number {
+    return this.#retry.length;
   }
 
   /**
    * The local sessions an event names. A CAEP session-revoked with an IdP session names only the local
    * sessions started from it. Every other event names every local session of the person (by subject,
    * then email), whatever session a complex subject also names: an account event is about the account.
+   * A complex subject that names only a session names the local sessions started from it.
    */
-  async #sessionsFor(type: string, subject: SubjectRef): Promise<string[]> {
-    if (type === EVENT.verification || type === EVENT.streamUpdated) return [];
-    if (type === EVENT.sessionRevoked && subject.idpSession) return this.#index.byIdpSession(subject.idpSession);
-    if (subject.person) return this.#index.byPerson(subject.person);
-    if (subject.email) return this.#index.byEmail(subject.email);
-    return [];
+  async #sessionsFor(type: string, subject: SubjectRef, createdBy?: number): Promise<SessionLookup> {
+    if (type === EVENT.verification || type === EVENT.streamUpdated) return { ids: [], missed: false };
+    if (type === EVENT.sessionRevoked && subject.idpSession) return this.#lookup('idpSession', subject.idpSession, createdBy);
+    if (subject.person) return this.#lookup('person', subject.person, createdBy);
+    if (subject.email) return this.#lookup('email', subject.email, createdBy);
+    if (subject.idpSession) return this.#lookup('idpSession', subject.idpSession, createdBy);
+    return { ids: [], missed: false };
+  }
+
+  /**
+   * The index's `lookup` when it has one; otherwise its three lookups, where a miss throws. Those know
+   * nothing of when a session was created, so `createdBy` needs an index with `lookup`.
+   */
+  async #lookup(field: SessionField, value: string, createdBy?: number): Promise<SessionLookup> {
+    if (this.#index.lookup) return await this.#index.lookup(field, value, createdBy === undefined ? undefined : { createdBy });
+    const ids = field === 'person' ? await this.#index.byPerson(value)
+      : field === 'email' ? await this.#index.byEmail(value)
+        : await this.#index.byIdpSession(value);
+    return { ids, missed: false };
   }
 
   async #forget(localId: string): Promise<void> {
@@ -582,11 +762,17 @@ export class SignalsReceiver {
     await this.#subjectCall(false, session);
   }
 
-  /** The sessions the index still holds for this session's person (by subject, else email). */
+  /**
+   * The live sessions the index still holds for this session's person (by subject, else email). The
+   * lookups answer ended entries too, for revocations; one that has ended is no reason to keep the
+   * subject on the stream.
+   */
   async #othersOf(session: TrackedSession): Promise<string[]> {
-    if (session.person) return await this.#index.byPerson(session.person);
-    if (session.email) return await this.#index.byEmail(session.email);
-    return [];
+    const ids = session.person ? await this.#index.byPerson(session.person)
+      : session.email ? await this.#index.byEmail(session.email) : [];
+    const live: string[] = [];
+    for (const id of ids) if (await this.#index.has(id)) live.push(id);
+    return live;
   }
 
   /**
@@ -678,6 +864,13 @@ export class SignalsReceiver {
     const r = await this.#call('POST', endpoint, { stream_id: this.#stream!.stream_id, ...(state ? { state } : {}) });
     if (r.status !== 200 && r.status !== 204) throw new WsFedError('ssf', `verification answered ${r.status}`);
   }
+}
+
+/** A whole number option at least `min`, or the default. */
+function count(v: number | undefined, fallback: number, name: string, min: number): number {
+  if (v === undefined) return fallback;
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < min) throw new WsFedError('config', `${name} must be a whole number, at least ${min}`);
+  return v;
 }
 
 function eventNames(value: unknown): string[] | undefined {

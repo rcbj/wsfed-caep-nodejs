@@ -40,6 +40,27 @@ export interface SessionIndex {
   has(localId: string): boolean | Promise<boolean>;
   /** Removes the session and returns it, or undefined when it was not tracked or had expired. */
   take(localId: string): TrackedSession | undefined | Promise<TrackedSession | undefined>;
+  /**
+   * Optional: the sessions whose `field` is `value`, like `byPerson`, `byEmail` and `byIdpSession`, and
+   * whether a row matched that this process could not open (`missed`) instead of throwing for it. The
+   * receiver ends the sessions it could read, and leaves the event for redelivery when `missed`. Without
+   * it the receiver uses the three lookups, and one unreadable row stops the whole lookup.
+   */
+  lookup?(field: SessionField, value: string, options?: LookupOptions): SessionLookup | Promise<SessionLookup>;
+}
+
+/** What `SessionIndex.lookup` is asked. */
+export interface LookupOptions {
+  /** Only sessions created at or before this time (milliseconds): an old event never ends a later sign-in. */
+  createdBy?: number | undefined;
+}
+
+/** What `SessionIndex.lookup` answers. */
+export interface SessionLookup {
+  /** The local sessions that matched and opened. */
+  ids: string[];
+  /** A matching row is under a key this process does not hold (it is kept). */
+  missed: boolean;
 }
 
 /** Which secondary index a lookup reads. */
@@ -104,7 +125,7 @@ export interface MemorySessionStoreOptions {
   log?: Pick<Console, 'warn'> | undefined;
 }
 
-const DROP_WARNING = 'wsfed-caep-nodejs: the session index is full of live sessions; the oldest are dropped, and a revocation will not reach them. Raise max, or set whenFull: \'refuse\'';
+const DROP_WARNING = 'wsfed-caep-nodejs: the session index is full of live sessions; the oldest are dropped, and isTracked() answers false for them, and a revocation will not reach them. Raise max, or set whenFull: \'refuse\'';
 
 /**
  * The built-in store: one process's memory, at most `max` rows. An insert that would pass the bound
@@ -149,6 +170,16 @@ export class MemorySessionStore implements SessionStore {
 
   get size(): number {
     return this.#rows.size;
+  }
+
+  /** The bound this store was made with. */
+  get max(): number {
+    return this.#max;
+  }
+
+  /** What this store does at its bound when every row is live. */
+  get whenFull(): WhenFull {
+    return this.#whenFull;
   }
 
   get(slot: string): SessionRow | undefined {
@@ -456,8 +487,13 @@ class IndexCore {
       const e = opened === 'bad' ? undefined : opened;
       return then(this.#store.delete(slot, row.version), (removed): Maybe<TrackedSession | undefined> => {
         // Another writer changed the row between the read and the delete (a lastUsedAt write-back):
-        // read it again. Gone altogether means someone else took it, and only one taker gets it.
-        if (!removed) return attempt < 3 ? this.take(localId, attempt + 1) : undefined;
+        // read it again. Gone altogether means someone else took it, and only one taker gets it. A row
+        // that kept changing is not taken, and that is an error, never "not tracked": the session would
+        // otherwise outlive a revocation that found it.
+        if (!removed) {
+          if (attempt < 3) return this.take(localId, attempt + 1);
+          throw new Error('the session index entry kept changing while it was taken; try again');
+        }
         if (!e) return undefined;
         return {
           localId: e.localId, person: e.person, email: e.email, idpSession: e.idpSession,
@@ -471,22 +507,38 @@ class IndexCore {
    * The sessions whose `field` is `value`, for an event: an entry past its lifetimes is STILL returned
    * (the application's own session may outlive it, and a revocation must reach it); the receiver removes
    * it after `onEndSessions`. A worthless row is deleted. A row under a key this process does not hold
-   * throws `cache_key_unavailable`, so the receiver leaves the event for redelivery rather than report
-   * that nobody matched.
+   * is kept and sets `missed`, and the rows that open are still answered, so the receiver ends those
+   * and leaves the event for redelivery rather than report that nobody matched. A key provider that
+   * fails throws `cache_key_unavailable`.
    */
-  find(field: SessionField, value: string): Maybe<string[]> {
+  lookup(field: SessionField, value: string, options: LookupOptions = {}): Maybe<SessionLookup> {
     const hash = this.#hash(field, value)!;
     return then(this.#store.find(field, hash), (rows) => {
-      const out: string[] = [];
+      const ids: string[] = [];
+      let missed = false;
       for (const row of rows) {
-        const e = this.#opened(row);
+        const e = this.#decode(row);
+        if (e === 'miss') {
+          missed = true;
+          continue;
+        }
         if (e === 'bad') {
           quietly(this.#store.delete(row.slot, row.version));
           continue;
         }
-        if (e[field] === value) out.push(e.localId);
+        if (e[field] !== value) continue;
+        if (options.createdBy !== undefined && e.createdAt > options.createdBy) continue;
+        ids.push(e.localId);
       }
-      return out;
+      return { ids, missed };
+    });
+  }
+
+  /** `lookup`, throwing `cache_key_unavailable` when a row did not open. */
+  find(field: SessionField, value: string): Maybe<string[]> {
+    return then(this.lookup(field, value), (found) => {
+      if (found.missed) throw new WsFedError('cache_key_unavailable', 'an index entry is sealed under a key this process does not hold');
+      return found.ids;
     });
   }
 }
@@ -536,18 +588,32 @@ export class StoredSessionIndex implements SessionIndex {
   async byIdpSession(idpSession: string): Promise<string[]> {
     return this.#core.find('idpSession', idpSession);
   }
+
+  async lookup(field: SessionField, value: string, options?: LookupOptions): Promise<SessionLookup> {
+    return this.#core.lookup(field, field === 'email' ? value.toLowerCase() : value, options);
+  }
 }
 
 /**
  * The default: one process's memory (a `MemorySessionStore` of `max` rows, or the one given, which
  * several instances may share), sealed under the store's random key unless `cacheKeyProvider` says
- * otherwise. Synchronous.
+ * otherwise. Synchronous. With a store given, `max` and `whenFull` may be given too and must be the
+ * store's own: a store is bounded once, where it is made, and a different value is a TypeError rather
+ * than ignored.
  */
 export class MemorySessionIndex implements SessionIndex {
   readonly #core: IndexCore;
 
   constructor(options: number | (SessionIndexOptions & { max?: number; whenFull?: WhenFull; store?: MemorySessionStore }) = {}) {
     const o = typeof options === 'number' ? { max: options } : options;
+    if (o.store) {
+      if (o.max !== undefined && o.max !== o.store.max) {
+        throw new TypeError(`max is ${o.max} and the store given is bounded at ${o.store.max}; bound the store where it is made`);
+      }
+      if (o.whenFull !== undefined && o.whenFull !== o.store.whenFull) {
+        throw new TypeError(`whenFull is '${o.whenFull}' and the store given is '${o.store.whenFull}'; set it where the store is made`);
+      }
+    }
     this.#core = new IndexCore(o.store ?? new MemorySessionStore({ max: o.max, whenFull: o.whenFull, log: o.log }), o);
     redacted(this, 'MemorySessionIndex');
   }
@@ -578,6 +644,10 @@ export class MemorySessionIndex implements SessionIndex {
 
   byIdpSession(idpSession: string): string[] {
     return this.#core.find('idpSession', idpSession) as string[];
+  }
+
+  lookup(field: SessionField, value: string, options?: LookupOptions): SessionLookup {
+    return this.#core.lookup(field, field === 'email' ? value.toLowerCase() : value, options) as SessionLookup;
   }
 }
 

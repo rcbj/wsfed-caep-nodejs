@@ -1,16 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 //
-// The session index and replay cache, after review: eviction takes ended rows first and never drops a
-// live one; base64url is read strictly; take() keeps a row it cannot open; legacy replay keys during a
-// rolling upgrade.
+// The session index and replay cache, after review: eviction takes ended rows first, and a full store
+// of live rows drops the oldest (or refuses, opt-in); base64url is read strictly; take() keeps a row it
+// cannot open, and throws for one that keeps changing; legacy replay keys during a rolling upgrade.
 
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { describe, it } from 'node:test';
 import {
-  MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RelyingParty, StaticCacheKeyProvider, WsFedError,
-  type ReplayCache, type TrackedSession,
+  MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RelyingParty, StaticCacheKeyProvider, StoredSessionIndex, WsFedError,
+  type ReplayCache, type SessionRow, type SessionStore, type TrackedSession,
 } from '../src/index.ts';
 import { slotKey } from '../src/cache-crypto.ts';
 import { IDP_ENTITY, REALM, REPLY, RP_CERT, RP_KEY, idpMetadata, wresult } from './stub-idp.ts';
@@ -154,5 +154,30 @@ describe('review: replay keys across a rolling upgrade', () => {
     ids.add(`${issuerOf(old)} ${assertionIdOf(old)}`);
     await reply(rp, old);
     assert.equal(ids.size, 2, 'the raw id and one hash');
+  });
+});
+
+describe('review: the nits', () => {
+  it('take() throws, rather than answer "not tracked", for a row that keeps changing under it', async () => {
+    const rows = new Map<string, SessionRow>();
+    let version = 0;
+    const store: SessionStore = {
+      get: (slot) => rows.get(slot),
+      put: (row) => { rows.set(row.slot, { ...row, version: ++version }); },
+      // Another writer always gets in first: every delete finds a newer version.
+      delete: (slot) => { const row = rows.get(slot); if (row) rows.set(slot, { ...row, version: ++version }); return false; },
+      find: () => [],
+    };
+    const index = new StoredSessionIndex({ store, cacheKeyProvider: new RandomCacheKeyProvider() });
+    await index.add(session('busy'));
+    await assert.rejects(index.take('local-busy'), /kept changing/);
+    assert.equal(rows.size, 1);
+  });
+
+  it('a MemorySessionIndex over a given store accepts its max and whenFull, and refuses different ones', () => {
+    const store = new MemorySessionStore({ max: 5, whenFull: 'refuse' });
+    assert.doesNotThrow(() => new MemorySessionIndex({ store, max: 5, whenFull: 'refuse' }));
+    assert.throws(() => new MemorySessionIndex({ store, max: 6 }), TypeError);
+    assert.throws(() => new MemorySessionIndex({ store, whenFull: 'drop-oldest' }), TypeError);
   });
 });

@@ -69,9 +69,9 @@ async function startTransmitter(): Promise<Stub> {
   return { url: base, queue, acked, errs, get created() { return created; }, close: () => new Promise((r) => server.close(() => r())) } as Stub;
 }
 
-function set(stub: Stub, type: string, subId: object, extra: object = {}, opts: { key?: typeof privateKey; aud?: string; iss?: string } = {}): string {
+function set(stub: Stub, type: string, subId: object, extra: object = {}, opts: { key?: typeof privateKey; aud?: string; iss?: string; iat?: number } = {}): string {
   const jti = randomUUID();
-  stub.queue.set(jti, jws({ iss: opts.iss ?? stub.url, aud: opts.aud ?? 'my-app', jti, iat: Math.floor(Date.now() / 1000), sub_id: subId, events: { [type]: { event_timestamp: 1, ...extra } } }, opts.key));
+  stub.queue.set(jti, jws({ iss: opts.iss ?? stub.url, aud: opts.aud ?? 'my-app', jti, iat: opts.iat ?? Math.floor(Date.now() / 1000), sub_id: subId, events: { [type]: { event_timestamp: 1, ...extra } } }, opts.key));
   return jti;
 }
 
@@ -355,6 +355,149 @@ describe('the Shared Signals receiver', () => {
       for (let i = 0; i < 6; i++) assert.equal(other.has(`L-${who}-${i}`), false);
       assert.equal(new Set(ended).size, ended.length, 'no session ended twice');
     }
+  });
+
+  it('bounded redelivery: unacknowledged through the window whatever the number of deliveries, then refused and retry-listed, and applied again on recovery', async () => {
+    const warns: string[] = [];
+    let t = Date.now();
+    let broken = false;
+    const inner = new MemorySessionIndex();
+    const index = {
+      add: (s: TrackedSession) => inner.add(s), remove: (id: string) => inner.remove(id), has: (id: string) => inner.has(id),
+      take: (id: string) => inner.take(id), byEmail: (e: string) => inner.byEmail(e), byIdpSession: (s: string) => inner.byIdpSession(s),
+      byPerson: async (p: string) => { if (broken) throw new Error('database down'); return inner.byPerson(p); },
+    };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, now: () => t, onEndSessions: (ids) => { ended.push(...ids); }, log: { info() {}, warn: (m: string) => { warns.push(m); }, error() {} } });
+    await r.start();
+    r.stop();
+    await r.track('L-bound', login('bound', 'IDP-bound'));
+    broken = true;
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bound' });
+    for (let i = 0; i < 8; i++) {
+      await r.pollOnce();
+      t += 60_000;
+      assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), `delivery ${i + 1}: neither acknowledged nor reported`);
+    }
+    assert.deepEqual(ended, []);
+    t += 15 * 60_000;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(jti in stub.errs && !stub.acked.includes(jti), 'past the window: reported, never acknowledged');
+    assert.equal(r.retryListLength, 1);
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 1, 'still listed while the index fails');
+    broken = false;
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-bound'], 'applied again at the start of a poll');
+    assert.equal(r.retryListLength, 0);
+    assert.equal(await r.isTracked('L-bound'), false);
+    assert.equal(warns.filter((m) => /left for redelivery/.test(m)).length, 1, 'one log line for the SET');
+    assert.ok(warns.every((m) => !m.includes(jti)), 'and it names nothing');
+  });
+
+  it('bounded redelivery: the retry list is bounded, drops the oldest, and logs that once', async () => {
+    const errors: string[] = [];
+    const real = new RandomCacheKeyProvider();
+    let down = false;
+    const provider = { current: () => real.current(), byId: (k: string) => real.byId(k), indexKey: () => { if (down) throw new Error('kms'); return real.indexKey(); } };
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ cacheKeyProvider: provider }), retryWindowMs: 0, retryListSize: 2, onEndSessions: () => {}, log: { info() {}, warn() {}, error: (m: string) => { errors.push(m); } } });
+    await r.start();
+    r.stop();
+    down = true;
+    const jtis = ['a', 'b', 'c'].map((w) => set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:full-${w}` }));
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(jtis.every((j) => j in stub.errs));
+    assert.equal(r.retryListLength, 2);
+    assert.equal(errors.filter((m) => /retry list is full/.test(m)).length, 1);
+    down = false;
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 0);
+  });
+
+  it('a retry-listed event ends only the sessions created at or before its iat', async () => {
+    const real = new RandomCacheKeyProvider();
+    let down = false;
+    let t = Date.now();
+    const provider = { current: () => real.current(), byId: (k: string) => real.byId(k), indexKey: () => { if (down) throw new Error('kms'); return real.indexKey(); } };
+    const ended: string[] = [];
+    const quiet = { info() {}, warn() {}, error() {} };
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ cacheKeyProvider: provider, now: () => t }), retryWindowMs: 0, now: () => t, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-iat-old', login('iat', 'IDP-iat-1'));
+    down = true;
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:iat' }, {}, { iat: Math.floor(t / 1000) });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(jti in stub.errs);
+    assert.equal(r.retryListLength, 1);
+    down = false;
+    t += 60_000;
+    await r.track('L-iat-new', login('iat', 'IDP-iat-2'));
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-iat-old']);
+    assert.equal(await r.isTracked('L-iat-old'), false);
+    assert.equal(await r.isTracked('L-iat-new'), true, 'a sign-in after the event is not ended by it');
+    assert.equal(r.retryListLength, 0);
+  });
+
+  it('one unreadable row does not stop the lookup: the readable sessions end, and the SET is left for the process that can read the rest', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ik = randomBytes(32);
+    const k1 = randomBytes(32);
+    const store = new MemorySessionStore();
+    const endedA: string[] = [];
+    const endedB: string[] = [];
+    const a = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', ik) }), onEndSessions: (ids) => { endedA.push(...ids); }, log: quiet });
+    const b = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) }), onEndSessions: (ids) => { endedB.push(...ids); }, log: quiet });
+    for (const r of [a, b]) { await r.start(); r.stop(); }
+    await a.track('L-mix-k2', login('mix', 'IDP-mix-2'));
+    await b.track('L-mix-k1', login('mix', 'IDP-mix-1'));
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:mix' });
+    await b.pollOnce();
+    await b.pollOnce();
+    assert.deepEqual(endedB, ['L-mix-k1'], 'the readable session ended');
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'and the SET left for redelivery');
+    await a.pollOnce();
+    await a.pollOnce();
+    assert.deepEqual(endedA, ['L-mix-k2']);
+    assert.ok(stub.acked.includes(jti));
+  });
+
+  it('a complex subject that names only a session ends the local sessions started from it', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-so-1', login('so', 'IDP-so-1'));
+    await r.track('L-so-2', login('so', 'IDP-so-2'));
+    set(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-so-1' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-so-1']);
+    assert.equal(await r.isTracked('L-so-2'), true);
+  });
+
+  it('a throwing onEndSessions: the index rows are removed first, the SET is acknowledged, and one line is logged', async () => {
+    const errors: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: () => { throw new Error('application down'); }, log: { info() {}, warn() {}, error: (m: string) => { errors.push(m); } } });
+    let seenTracked: boolean | undefined;
+    const r2 = r;
+    await r.start();
+    r.stop();
+    await r.track('L-cb', login('cb', 'IDP-cb'));
+    r.on(EVENT.accountDisabled, async () => { seenTracked = await r2.isTracked('L-cb'); });
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:cb' });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.equal(await r.isTracked('L-cb'), false, 'removed from the index');
+    assert.equal(seenTracked, false, 'before the handlers ran');
+    assert.ok(stub.acked.includes(jti) && !(jti in stub.errs), 'acknowledged');
+    assert.equal(errors.filter((m) => /onEndSessions threw/.test(m)).length, 1);
+    assert.ok(errors.every((m) => !m.includes(jti) && !m.includes('application down')));
   });
 
   it('names all eight CAEP and fourteen RISC event types', () => {
