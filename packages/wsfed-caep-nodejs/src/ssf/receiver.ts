@@ -60,6 +60,8 @@ const MAX_FAILING = 10_000;
 export const DEFAULT_RETRY_WINDOW_MS = 900_000;
 /** How many events past that window the receiver keeps, to apply again at every poll. */
 export const DEFAULT_RETRY_LIST_SIZE = 10_000;
+/** How far after a listed event's `iat` a session may have been created and still be ended by it: 60 s. */
+export const DEFAULT_RETRY_CLOCK_SKEW_MS = 60_000;
 const LEFT_FOR_REDELIVERY = 'ssf: a SET was left for redelivery: the session index could not be read or changed';
 const REFUSED_FOR_RETRY = 'the session index could not be read or changed';
 const RETRY_LIST_FULL = 'ssf: the retry list is full; the oldest events on it are dropped, and the sessions they name are not ended';
@@ -85,9 +87,9 @@ interface RetryItem {
   iat?: number | undefined;
   txn?: string | undefined;
   /**
-   * Set when the event goes on the retry list: only sessions created at or before this (milliseconds;
-   * the end of the SET's `iat` second, or the SET's first failure when it has no `iat`) are ended when
-   * it is applied again, so a later sign-in is never ended by an old event.
+   * Set when the event goes on the retry list: only sessions created at or before this (milliseconds:
+   * the SET's `iat`, or its first failure when it has no `iat`, plus `retryClockSkewMs`) are ended when
+   * it is applied again, so a later sign-in is not ended by an old event.
    */
   createdBy?: number | undefined;
 }
@@ -173,6 +175,12 @@ export interface SignalsReceiverOptions {
   retryWindowMs?: number;
   /** At most this many events on the retry list; when full the oldest is dropped (and logged). Default 10,000. */
   retryListSize?: number;
+  /**
+   * An event applied again from the retry list ends only the sessions created at or before its SET's
+   * `iat` plus this, in milliseconds. The transmitter's clock and this one can differ, and signing a
+   * fresh sign-in out once more is the safer error than missing a revocation. Default 60 s; 0 is off.
+   */
+  retryClockSkewMs?: number;
   /** The clock for `retryWindowMs`, in milliseconds. Default `Date.now`. */
   now?: () => number;
 }
@@ -204,9 +212,10 @@ interface StreamConfig {
 }
 
 export class SignalsReceiver {
-  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects' | 'retryWindowMs' | 'retryListSize' | 'now'>> & SignalsReceiverOptions;
+  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects' | 'retryWindowMs' | 'retryListSize' | 'retryClockSkewMs' | 'now'>> & SignalsReceiverOptions;
   readonly #retryWindow: number;
   readonly #retryListSize: number;
+  readonly #retrySkew: number;
   readonly #now: () => number;
   /**
    * The SETs left for redelivery, by jti, oldest first: when each first failed, and which of its event
@@ -290,6 +299,7 @@ export class SignalsReceiver {
     this.#index = this.#o.sessionIndex;
     this.#retryWindow = count(options.retryWindowMs, DEFAULT_RETRY_WINDOW_MS, 'retryWindowMs', 0);
     this.#retryListSize = count(options.retryListSize, DEFAULT_RETRY_LIST_SIZE, 'retryListSize', 1);
+    this.#retrySkew = count(options.retryClockSkewMs, DEFAULT_RETRY_CLOCK_SKEW_MS, 'retryClockSkewMs', 0);
     this.#now = options.now ?? Date.now;
     this.#addSubjects = options.addSubjects !== false;
     this.#pep = kept;
@@ -697,7 +707,7 @@ export class SignalsReceiver {
     this.#failing.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: REFUSED_FOR_RETRY };
     for (const listed of remaining) {
-      const item = { ...listed, createdBy: listed.iat === undefined ? first : (listed.iat + 1) * 1000 - 1 };
+      const item = { ...listed, createdBy: (listed.iat === undefined ? first : listed.iat * 1000) + this.#retrySkew };
       if (this.#retry.length >= this.#retryListSize) {
         this.#retry.shift();
         if (!this.#retryDropping) this.#o.log.error(RETRY_LIST_FULL);

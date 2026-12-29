@@ -416,32 +416,44 @@ describe('the Shared Signals receiver', () => {
     assert.equal(r.retryListLength, 0);
   });
 
-  it('a retry-listed event ends only the sessions created at or before its iat', async () => {
-    const real = new RandomCacheKeyProvider();
-    let down = false;
-    let t = Date.now();
-    const provider = { current: () => real.current(), byId: (k: string) => real.byId(k), indexKey: () => { if (down) throw new Error('kms'); return real.indexKey(); } };
-    const ended: string[] = [];
-    const quiet = { info() {}, warn() {}, error() {} };
-    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ cacheKeyProvider: provider, now: () => t }), retryWindowMs: 0, now: () => t, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
-    await r.start();
-    r.stop();
-    await r.track('L-iat-old', login('iat', 'IDP-iat-1'));
-    down = true;
-    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:iat' }, {}, { iat: Math.floor(t / 1000) });
-    await r.pollOnce();
-    await r.pollOnce();
-    assert.ok(jti in stub.errs);
-    assert.equal(r.retryListLength, 1);
-    down = false;
-    t += 60_000;
-    await r.track('L-iat-new', login('iat', 'IDP-iat-2'));
-    await r.pollOnce();
-    assert.deepEqual(ended, ['L-iat-old']);
-    assert.equal(await r.isTracked('L-iat-old'), false);
-    assert.equal(await r.isTracked('L-iat-new'), true, 'a sign-in after the event is not ended by it');
-    assert.equal(r.retryListLength, 0);
-  });
+  for (const c of [
+    { skew: undefined, ended: ['L-iat-0', 'L-iat-30'], survives: ['L-iat-90'] },
+    { skew: 0, ended: ['L-iat-0'], survives: ['L-iat-30', 'L-iat-90'] },
+  ]) {
+    it(`a retry-listed event ends only the sessions created by its iat plus retryClockSkewMs (${c.skew ?? 'default 60 s'})`, async () => {
+      const real = new RandomCacheKeyProvider();
+      let down = false;
+      const iat = Math.floor(Date.now() / 1000);
+      let t = iat * 1000;
+      const provider = { current: () => real.current(), byId: (k: string) => real.byId(k), indexKey: () => { if (down) throw new Error('kms'); return real.indexKey(); } };
+      const ended: string[] = [];
+      const quiet = { info() {}, warn() {}, error() {} };
+      const person = `iat${c.skew ?? 'd'}`;
+      const r = new SignalsReceiver({
+        transmitter: stub.url, sessionIndex: new MemorySessionIndex({ cacheKeyProvider: provider, now: () => t }), retryWindowMs: 0, now: () => t,
+        ...(c.skew === undefined ? {} : { retryClockSkewMs: c.skew }), onEndSessions: (ids) => { ended.push(...ids); }, log: quiet,
+      });
+      await r.start();
+      r.stop();
+      // At the iat, 30 s after it and 90 s after it.
+      for (const after of [0, 30, 90]) {
+        t = iat * 1000 + after * 1000;
+        await r.track(`L-iat-${after}`, login(person, `IDP-iat-${after}`));
+      }
+      down = true;
+      const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${person}` }, {}, { iat });
+      await r.pollOnce();
+      await r.pollOnce();
+      assert.ok(jti in stub.errs);
+      assert.equal(r.retryListLength, 1);
+      down = false;
+      await r.pollOnce();
+      assert.deepEqual(ended.sort(), c.ended);
+      for (const id of c.ended) assert.equal(await r.isTracked(id), false, id);
+      for (const id of c.survives) assert.equal(await r.isTracked(id), true, `${id} survives`);
+      assert.equal(r.retryListLength, 0);
+    });
+  }
 
   it('one unreadable row does not stop the lookup: the readable sessions end, and the SET is left for the process that can read the rest', async () => {
     const quiet = { info() {}, warn() {}, error() {} };

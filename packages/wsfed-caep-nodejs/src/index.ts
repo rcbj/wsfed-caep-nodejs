@@ -40,7 +40,7 @@ export { DECRYPTION_FAILED } from './encryption.ts';
 export type { DecryptOptions } from './encryption.ts';
 export { encryptionMethods } from './metadata.ts';
 export type { KeyPair, KeyPairOptions } from './x509.ts';
-export { SignalsReceiver, DEFAULT_RETRY_WINDOW_MS, DEFAULT_RETRY_LIST_SIZE } from './ssf/receiver.ts';
+export { SignalsReceiver, DEFAULT_RETRY_WINDOW_MS, DEFAULT_RETRY_LIST_SIZE, DEFAULT_RETRY_CLOCK_SKEW_MS } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions, SubjectsHealth } from './ssf/receiver.ts';
 export {
   MemorySessionIndex, MemorySessionStore, StoredSessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE,
