@@ -19,7 +19,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { DOMParser } from '@xmldom/xmldom';
 import { ALGORITHM_TABLE, providerOf } from '../src/crypto/algorithms.ts';
-import { standardXml } from '../src/crypto/standard.ts';
+import { standardJose, standardXml } from '../src/crypto/standard.ts';
 import { contentCiphers, decryptElementWithProvider } from '../src/encryption.ts';
 import { readIdpMetadata } from '../src/metadata.ts';
 import { SIGNATURE_ALGORITHMS, verifySigned } from '../src/signature.ts';
@@ -36,6 +36,9 @@ const XENC11 = 'http://www.w3.org/2009/xmlenc11#';
 const IYA_ROWS: Record<string, string> = {
   'jws ES256K': 'jose: none planned (secp256k1 is not in Web Cryptography)',
   'jws EdDSA/Ed448': 'jose: none planned (Ed448 is not in Node.js Web Cryptography)',
+  'jws ML-DSA-44': 'jose 6.3.1 already verifies it: when Node marks WebCrypto ML-DSA stable',
+  'jws ML-DSA-65': 'jose 6.3.1 already verifies it: when Node marks WebCrypto ML-DSA stable',
+  'jws ML-DSA-87': 'jose 6.3.1 already verifies it: when Node marks WebCrypto ML-DSA stable',
   'jws SLH-DSA-SHA2-128s': 'jose: a release with SLH-DSA',
   'jws SLH-DSA-SHAKE-128s': 'jose: a release with SLH-DSA',
   'jws ML-DSA-44-ES256': 'jose: after draft-ietf-jose-pq-composite-sigs is an RFC',
@@ -71,7 +74,7 @@ describe('the algorithm table', () => {
     assert.deepEqual(iya.map((row) => `${row.kind} ${row.id}`).sort(), Object.keys(IYA_ROWS).sort());
     for (const row of iya) {
       assert.ok(row.until && row.until.length > 10, `${row.id} says which release takes it`);
-      const library = IYA_ROWS[`${row.kind} ${row.id}`]!.split(':')[0]!;
+      const library = IYA_ROWS[`${row.kind} ${row.id}`]!.split(/[: ]/)[0]!;
       assert.ok(row.until.startsWith(library), `${row.id}: ${row.until}`);
     }
     for (const row of ALGORITHM_TABLE.filter((r) => r.provider === 'standard')) assert.equal(row.until, undefined, row.id);
@@ -133,6 +136,20 @@ async function together<T>(n: number, task: (i: number) => Promise<T>): Promise<
   go();
   return Promise.allSettled(all);
 }
+
+describe('rows waiting on a runtime, not on a library release', () => {
+  it('jose verifies every ML-DSA vector already, so moving those rows is a one-word change', async () => {
+    for (const alg of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
+      assert.equal(providerOf('jws', alg), 'iya');
+      const v = jwsByFile(`${alg}.json`);
+      const payload = await standardJose.verify(v.token, alg, v.jwks.keys[0]!);
+      assert.ok(payload, `jose verifies ${alg}`);
+      assert.deepEqual(JSON.parse(Buffer.from(payload).toString('utf8')), v.payload);
+      const bad = jwsByFile(`${alg}--sig-flipped.json`);
+      assert.equal(await standardJose.verify(bad.token, alg, bad.jwks.keys[0]!), undefined, `jose refuses ${alg}--sig-flipped`);
+    }
+  });
+});
 
 describe('concurrency: standard and iya providers at once', () => {
   it('concurrency: 96 verifications and decryptions, mixing both providers, all released together', async () => {

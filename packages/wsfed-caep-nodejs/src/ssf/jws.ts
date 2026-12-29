@@ -8,8 +8,8 @@
 // under 2048 bits are refused; `none`, the HMAC algorithms and a header with `crit` are refused; base64url
 // is decoded strictly, in every segment and in every key member (n, e, x, y, pub), for both providers.
 // Then the algorithm table (src/crypto/algorithms.ts) names the provider of the row:
-// jose for RS/PS/ES256-512, EdDSA on Ed25519, Ed25519 and ML-DSA; this library's own code
-// (src/crypto/iya/jws.ts) for ES256K, EdDSA on Ed448, SLH-DSA and the composites. jose has no extension
+// jose for RS/PS/ES256-512, EdDSA on Ed25519 and Ed25519; this library's own code
+// (src/crypto/iya/jws.ts) for ES256K, EdDSA on Ed448, ML-DSA, SLH-DSA and the composites. jose has no extension
 // point for an algorithm, so the dispatch is here, on the protected header's `alg`, before jose is asked.
 
 import { WsFedError } from '../errors.ts';

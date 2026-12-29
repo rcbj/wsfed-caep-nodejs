@@ -159,7 +159,7 @@ describe('iya-sts signature interop vectors (JWS)', () => {
       }
       await assert.rejects(verifyCompactJws(`${h}.${p}.${s}`, [{ ...jwk, x: `${String(jwk.x)}=` }]), /x member is not canonical base64url/, c.alg);
     }
-    // An RSA modulus and an AKP public key, on the standard provider; an AKP key on the iya provider.
+    // An RSA modulus, on the standard provider; AKP public keys, on the iya provider.
     for (const name of ['RS256.json', 'ML-DSA-44.json', 'SLH-DSA-SHA2-128s.json']) {
       const v = vectors.find((x) => x.file.endsWith(`/${name}`))!;
       const key = v.jwks.keys[0]!;

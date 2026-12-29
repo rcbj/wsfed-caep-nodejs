@@ -41,6 +41,7 @@ const XENC11 = 'http://www.w3.org/2009/xmlenc11#';
 
 const JOSE_NONE = 'jose: no release planned (jose 6 is Web Cryptography only, which has no';
 const JOSE_DRAFT = 'jose: after the draft is an RFC and a jose release ships it (we pin the draft wire format ourselves)';
+const JOSE_WEBCRYPTO_MLDSA = 'jose 6.3.1 already verifies it: when Node marks WebCrypto ML-DSA stable';
 const XML_CRYPTO = 'xml-crypto: a release after 6.4.0 that ships it (none announced)';
 const XML_ENC = 'xml-encryption: a release after 6.0.2 that ships it (none announced)';
 
@@ -57,7 +58,11 @@ export const ALGORITHM_TABLE: readonly AlgorithmRow[] = Object.freeze([
   std('jws', 'EdDSA/Ed25519'),
   iya('jws', 'EdDSA/Ed448', `${JOSE_NONE} Ed448 in Node.js)`),
   std('jws', 'Ed25519'),
-  std('jws', 'ML-DSA-44'), std('jws', 'ML-DSA-65'), std('jws', 'ML-DSA-87'),
+  // jose verifies these on Node.js's Web Cryptography ML-DSA, which Node.js still marks experimental
+  // (ExperimentalWarning); test/algorithm-table.test.ts checks that jose passes their vectors.
+  iya('jws', 'ML-DSA-44', JOSE_WEBCRYPTO_MLDSA),
+  iya('jws', 'ML-DSA-65', JOSE_WEBCRYPTO_MLDSA),
+  iya('jws', 'ML-DSA-87', JOSE_WEBCRYPTO_MLDSA),
   iya('jws', 'SLH-DSA-SHA2-128s', 'jose: a release with SLH-DSA (needs it in Web Cryptography first; draft JOSE name)'),
   iya('jws', 'SLH-DSA-SHAKE-128s', 'jose: a release with SLH-DSA (needs it in Web Cryptography first; draft JOSE name)'),
   iya('jws', 'ML-DSA-44-ES256', JOSE_DRAFT),
