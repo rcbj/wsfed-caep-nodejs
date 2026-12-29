@@ -104,9 +104,9 @@ export const ALGORITHM_TABLE: readonly AlgorithmRow[] = Object.freeze([
   std('xmlenc-content', `${XENC11}aes128-gcm`),
   iya('xmlenc-content', `${XENC11}aes192-gcm`, `${XML_ENC} (6.0.2 has AES-128-GCM and AES-256-GCM only)`),
   std('xmlenc-content', `${XENC11}aes256-gcm`),
-  std('xmlenc-content', `${XENC}aes128-cbc`),
+  iya('xmlenc-content', `${XENC}aes128-cbc`, `${XML_ENC} that decrypts AES-CBC with its insecure-algorithm check on (6.0.2 needs it off, which also admits RSA PKCS#1 v1.5)`),
   iya('xmlenc-content', `${XENC}aes192-cbc`, `${XML_ENC} (6.0.2 has AES-128-CBC and AES-256-CBC only)`),
-  std('xmlenc-content', `${XENC}aes256-cbc`),
+  iya('xmlenc-content', `${XENC}aes256-cbc`, `${XML_ENC} that decrypts AES-CBC with its insecure-algorithm check on (6.0.2 needs it off, which also admits RSA PKCS#1 v1.5)`),
 ].map((row) => Object.freeze(row)));
 
 const INDEX: ReadonlyMap<string, AlgorithmRow> = new Map(ALGORITHM_TABLE.map((row) => [`${row.kind} ${row.id}`, row]));

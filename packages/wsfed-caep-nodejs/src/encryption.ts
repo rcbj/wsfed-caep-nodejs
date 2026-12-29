@@ -20,8 +20,10 @@
 // where the content key is looked for, the ciphertext's shape, and the one error. The algorithm table
 // (src/crypto/algorithms.ts) then names who decrypts: xml-encryption (`standard`) when both the key
 // transport and the content cipher are standard rows (RSA-OAEP with a SHA-1, SHA-256 or SHA-512 digest;
-// AES-128/256-GCM and -CBC), and this library's own code (src/crypto/iya/xmlenc.ts) otherwise: ECDH-ES,
-// ML-KEM, an OAEP SHA-384 digest, AES-192. xml-encryption is not pluggable and decrypts key and content
+// AES-128/256-GCM), and this library's own code (src/crypto/iya/xmlenc.ts) otherwise: ECDH-ES, ML-KEM, an
+// OAEP SHA-384 digest, AES-192, and AES-CBC (xml-encryption decrypts CBC only with its insecure-algorithm
+// check turned off, which would admit RSA PKCS#1 v1.5 too). A child with the local name of an XML
+// Encryption element but another namespace is refused, on both routes. xml-encryption is not pluggable and decrypts key and content
 // in one call, so the dispatch is here, on the EncryptedKey's and the EncryptedData's method URIs.
 //
 // Every failure, whatever its cause, is one error with one message (DECRYPTION_FAILED), so that nothing
@@ -32,7 +34,7 @@ import type { KeyObject } from 'node:crypto';
 import type { Provider } from './crypto/algorithms.ts';
 import { routeOf, xmlProvider } from './crypto/route.ts';
 import { WsFedError } from './errors.ts';
-import { NS, attr, child, descendants, is, text } from './xml.ts';
+import { NS, attr, child, descendants, elementChildren, is, text } from './xml.ts';
 
 /** The one message every decryption failure carries. */
 export const DECRYPTION_FAILED = 'the encrypted XML could not be decrypted';
@@ -127,11 +129,41 @@ function b64(el: Element | undefined): Buffer {
   return Buffer.from(text(el).replace(/\s+/g, ''), 'base64');
 }
 
+/** The children XML Encryption defines for each element this library reads, by local name, with their namespace. */
+const KNOWN_CHILDREN: Record<string, Record<string, string>> = {
+  EncryptedData: { EncryptionMethod: NS.xenc, KeyInfo: NS.ds, CipherData: NS.xenc, EncryptionProperties: NS.xenc },
+  EncryptedKey: { EncryptionMethod: NS.xenc, KeyInfo: NS.ds, CipherData: NS.xenc, ReferenceList: NS.xenc, CarriedKeyName: NS.xenc },
+  EncryptionMethod: { DigestMethod: NS.ds, MGF: NS.xenc11, OAEPparams: NS.xenc, KeySize: NS.xenc, KeyDerivationMethod: NS.xenc11 },
+  CipherData: { CipherValue: NS.xenc, CipherReference: NS.xenc },
+};
+
+/**
+ * Refuses a child that has the local name of an element XML Encryption defines here but another
+ * namespace: a reader that matched by local name alone would take it for the real one.
+ */
+function refuseLookalikes(el: Element | undefined): void {
+  if (!el) return;
+  const known = KNOWN_CHILDREN[el.localName];
+  if (!known) return;
+  for (const c of elementChildren(el)) {
+    const ns = known[c.localName];
+    if (ns !== undefined && c.namespaceURI !== ns) refuse(`<${el.localName}> holds a ${c.localName} in the namespace ${c.namespaceURI ?? '(none)'}`);
+  }
+}
+
+/** {@link refuseLookalikes} on an EncryptedData or EncryptedKey, its EncryptionMethod and its CipherData. */
+function refuseLookalikesIn(el: Element): void {
+  refuseLookalikes(el);
+  refuseLookalikes(child(el, NS.xenc, 'EncryptionMethod'));
+  refuseLookalikes(child(el, NS.xenc, 'CipherData'));
+}
+
 /**
  * The table's row for one EncryptedKey's key management, after checking that the method is one this
  * library accepts and that it fits the key's type. RSA-OAEP rows are the URI and the OAEP digest.
  */
 function keyRow(encryptedKey: Element, key: KeyObject): string {
+  refuseLookalikesIn(encryptedKey);
   const type = key.asymmetricKeyType ?? '';
   const method = child(encryptedKey, NS.xenc, 'EncryptionMethod');
   const alg = method ? attr(method, 'Algorithm') ?? '' : '';
@@ -172,6 +204,7 @@ export function decryptElementWithProvider(encrypted: Element, key: KeyObject, o
     const allowCbc = !!options.allowCbc;
     const data = is(encrypted, NS.xenc, 'EncryptedData') ? encrypted : child(encrypted, NS.xenc, 'EncryptedData');
     if (!data) refuse(`<${encrypted.localName}> has no EncryptedData`);
+    refuseLookalikesIn(data);
     const method = child(data, NS.xenc, 'EncryptionMethod');
     const uri = method ? attr(method, 'Algorithm') ?? '' : '';
     const gcm = GCM[uri];

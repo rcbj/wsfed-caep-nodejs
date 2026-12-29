@@ -60,7 +60,9 @@ const IYA_ROWS: Record<string, string> = {
   [`xmlenc-key ${PQ}ml-kem-768`]: 'xml-encryption: a release after 6.0.2',
   [`xmlenc-key ${PQ}ml-kem-1024`]: 'xml-encryption: a release after 6.0.2',
   [`xmlenc-content ${XENC11}aes192-gcm`]: 'xml-encryption: a release after 6.0.2',
+  [`xmlenc-content ${XENC}aes128-cbc`]: 'xml-encryption: a release after 6.0.2 with CBC under its insecure-algorithm check',
   [`xmlenc-content ${XENC}aes192-cbc`]: 'xml-encryption: a release after 6.0.2',
+  [`xmlenc-content ${XENC}aes256-cbc`]: 'xml-encryption: a release after 6.0.2 with CBC under its insecure-algorithm check',
 };
 
 describe('the algorithm table', () => {

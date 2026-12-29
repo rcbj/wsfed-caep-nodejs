@@ -13,7 +13,8 @@
 //
 // xml-encryption decrypts the key and the content in one call, so whatever this provider unwraps it also
 // decrypts: AES-GCM (128/192/256), and AES-CBC (128/192/256, XML Encryption padding) when the caller has
-// allowed CBC. AES-192, which xml-encryption 6.0.2 lacks, is decrypted here under every key management.
+// allowed CBC. AES-192, which xml-encryption 6.0.2 lacks, and AES-CBC, which it decrypts only with its
+// insecure-algorithm check off, are decrypted here under every key management.
 //
 // This is the code src/encryption.ts held, moved and trimmed to those rows. Which methods are accepted,
 // the key types and the one error a sender sees are src/encryption.ts's, above this provider.
