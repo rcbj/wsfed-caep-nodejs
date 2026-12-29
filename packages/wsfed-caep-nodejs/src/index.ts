@@ -42,7 +42,14 @@ export { encryptionMethods } from './metadata.ts';
 export type { KeyPair, KeyPairOptions } from './x509.ts';
 export { SignalsReceiver } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions, SubjectsHealth } from './ssf/receiver.ts';
-export { MemorySessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE } from './ssf/session-index.ts';
-export type { SessionIndex, TrackedSession } from './ssf/session-index.ts';
+export {
+  MemorySessionIndex, MemorySessionStore, StoredSessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE,
+  DEFAULT_IDLE_TIMEOUT, DEFAULT_ABSOLUTE_LIFETIME,
+} from './ssf/session-index.ts';
+export type {
+  SessionField, SessionIndex, SessionIndexOptions, SessionRow, SessionRowInput, SessionStore, TrackedSession,
+} from './ssf/session-index.ts';
+export { RandomCacheKeyProvider, StaticCacheKeyProvider } from './cache-crypto.ts';
+export type { CacheKey, CacheKeyProvider } from './cache-crypto.ts';
 export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
 export type { SubjectRef } from './ssf/events.ts';

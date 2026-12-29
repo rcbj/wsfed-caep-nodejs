@@ -79,11 +79,15 @@ export interface SignalsReceiverOptions {
   headers?: () => Record<string, string> | Promise<Record<string, string>>;
   /** The event types to ask for. Default: CAEP's session and credential events and RISC's account events. */
   eventsRequested?: readonly string[];
-  /** The event types that END the matching local sessions. Default: session-revoked, account-disabled, account-purged, credential-compromise, sessions-revoked. */
+  /**
+   * The event types that END the matching local sessions. Default `DEFAULT_ENDING_EVENTS`: CAEP
+   * session-revoked, credential-change and token-claims-change; RISC account-disabled, account-purged,
+   * credential-compromise, sessions-revoked and identifier-changed.
+   */
   endOn?: readonly string[];
   /** Called with the local sessions an event ends. End them in the application's session store. */
   onEndSessions: (localIds: string[], event: SignalEvent) => void | Promise<void>;
-  /** The session index; default one process's memory. */
+  /** The session index; default a `MemorySessionIndex` (one process's memory, sealed under a random key). */
   sessionIndex?: SessionIndex;
   /** The assertion attribute (claim) holding the person's subject. Default iya-sts's (and AD FS's) `nameidentifier` claim. */
   subjectAttribute?: string;

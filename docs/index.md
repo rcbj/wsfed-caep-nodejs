@@ -34,6 +34,7 @@ What this library verifies, what it signs, and what it encrypts or decrypts is i
 
 - **[Server-side guide](guide.md):** configuration, registration, the login route, the reply URL, sign-out and the session, step by step.
 - **[Handling CAEP and RISC events](signals.md):** every CAEP and RISC event type, what it carries, what the receiver does by default, and a handler for each.
+- **[Session state: how it is kept](token-cache.md):** the session index and replay cache: sealed entries, hashed keys, lifetimes, key providers, and every default.
 - **[Configuration and API reference](reference.md):** every setting, the protocol, what is checked, encryption, errors and the API.
 - **[TypeScript API](api/)** (TypeDoc), generated from the source.
 - **[Setting up iya-sts](configure.md):** registering the relying party, and reading iya-sts's federation metadata into the library.

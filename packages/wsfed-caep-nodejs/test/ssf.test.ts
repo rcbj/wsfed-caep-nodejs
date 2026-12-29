@@ -10,7 +10,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CAEP_EVENTS, EVENT, MemorySessionIndex, RISC_EVENTS, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
+import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MemorySessionIndex, MemorySessionStore, RISC_EVENTS, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -118,8 +118,8 @@ describe('the Shared Signals receiver', () => {
 
     // CAEP session-revoked naming alice's first IdP session ends only L-a1.
     const j1 = set(stub, EVENT.sessionRevoked, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:alice' }, session: { format: 'opaque', id: 'IDP-A1' } });
-    // CAEP credential-change about bob ends nothing; it is handed to the handler.
-    const j2 = set(stub, EVENT.credentialChange, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' } }, { credential_type: 'password', change_type: 'update' });
+    // CAEP assurance-level-change about bob ends nothing; it is handed to the handler.
+    const j2 = set(stub, EVENT.assuranceLevelChange, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' } }, { namespace: 'NIST-AAL', current_level: 'nist-aal1', previous_level: 'nist-aal2', change_direction: 'decrease' });
     await r.pollOnce();
     assert.deepEqual(ended, [['L-a1']]);
     assert.equal(seen.find((e) => e.jti === j2)?.ended, false);
@@ -162,6 +162,70 @@ describe('the Shared Signals receiver', () => {
     assert.deepEqual(index.byPerson('urn:uuid:carol'), ['L-c1']);
     await r.pollOnce();
     for (const j of [forged, misaddressed, foreign]) assert.ok(j in stub.errs, `${j} reported`);
+  });
+
+  it('each revoking event removes exactly the named sessions, seen through a second index over the same store', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const user = (who: string) => ({ format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${who}` } });
+    const cases: Array<{ type: string; subject: (who: string) => object; ends: (who: string) => string[] }> = [
+      { type: EVENT.sessionRevoked, subject: (w) => ({ ...user(w), session: { format: 'opaque', id: `IDP-${w}-1` } }), ends: (w) => [`L-${w}-1`] },
+      { type: EVENT.sessionRevoked, subject: (w) => user(w), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
+      { type: EVENT.credentialChange, subject: (w) => user(w), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
+      { type: EVENT.tokenClaimsChange, subject: (w) => user(w), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
+      { type: EVENT.sessionsRevoked, subject: (w) => ({ format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${w}` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
+      { type: EVENT.accountDisabled, subject: (w) => ({ format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${w}` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
+      { type: EVENT.accountPurged, subject: (w) => ({ format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${w}` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
+      { type: EVENT.credentialCompromise, subject: (w) => ({ format: 'email', email: `${w.toUpperCase()}@example.com` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
+      { type: EVENT.identifierChanged, subject: (w) => ({ format: 'email', email: `${w}@example.com` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
+      { type: EVENT.assuranceLevelChange, subject: (w) => user(w), ends: () => [] },
+    ];
+    for (const c of cases) assert.equal(DEFAULT_ENDING_EVENTS.includes(c.type), c.ends('x').length > 0, c.type);
+    assert.ok(DEFAULT_EVENTS_REQUESTED.includes(EVENT.identifierChanged));
+    let n = 0;
+    for (const c of cases) {
+      n += 1;
+      const store = new MemorySessionStore();
+      const here = new MemorySessionIndex({ store });
+      const there = new MemorySessionIndex({ store });
+      const ended: string[] = [];
+      const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: here, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+      await r.start();
+      r.stop();
+      const who = `p${n}`;
+      const bystander = `q${n}`;
+      for (const w of [who, bystander]) {
+        await r.track(`L-${w}-1`, login(w, `IDP-${w}-1`));
+        await r.track(`L-${w}-2`, login(w, `IDP-${w}-2`));
+      }
+      set(stub, c.type, c.subject(who));
+      await r.pollOnce();
+      await r.pollOnce();
+      assert.deepEqual(ended.sort(), c.ends(who).sort(), c.type);
+      for (const w of [who, bystander]) {
+        for (const id of [`L-${w}-1`, `L-${w}-2`]) {
+          assert.equal(there.has(id), !c.ends(who).includes(id), `${c.type}: ${id} as the other index sees it`);
+        }
+      }
+    }
+  });
+
+  it('a sign-out racing a revoking event for the same sessions: each session is ended once, and none is left', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    for (let round = 0; round < 20; round++) {
+      const store = new MemorySessionStore();
+      const ended: string[] = [];
+      const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ store }), onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+      await r.start();
+      r.stop();
+      const who = `race${round}`;
+      for (let i = 0; i < 6; i++) await r.track(`L-${who}-${i}`, login(who, `IDP-${who}-${i}`));
+      set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${who}` });
+      await Promise.all([r.pollOnce(), ...Array.from({ length: 6 }, (_, i) => r.untrack(`L-${who}-${i}`))]);
+      await r.pollOnce();
+      const other = new MemorySessionIndex({ store });
+      for (let i = 0; i < 6; i++) assert.equal(other.has(`L-${who}-${i}`), false);
+      assert.equal(new Set(ended).size, ended.length, 'no session ended twice');
+    }
   });
 
   it('names all eight CAEP and fourteen RISC event types', () => {

@@ -56,15 +56,14 @@ interface SignalEvent {
 ### Choosing which events to receive, and which end sessions
 
 ```ts
-import { CAEP_EVENTS, EVENT, RISC_EVENTS, SignalsReceiver } from 'wsfed-caep-nodejs';
+import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, EVENT, RISC_EVENTS, SignalsReceiver } from 'wsfed-caep-nodejs';
 
 new SignalsReceiver({
   transmitter, tls, onEndSessions,
-  // Ask for every CAEP and RISC type (the default asks for the ten in DEFAULT_EVENTS_REQUESTED).
+  // Ask for every CAEP and RISC type (the default asks for the eleven in DEFAULT_EVENTS_REQUESTED).
   eventsRequested: [...CAEP_EVENTS, ...RISC_EVENTS],
-  // End sessions on these (the default is DEFAULT_ENDING_EVENTS, five types).
-  endOn: [EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged,
-          EVENT.credentialCompromise, EVENT.sessionsRevoked, EVENT.riskLevelChange],
+  // End sessions on these (the default is DEFAULT_ENDING_EVENTS, eight types).
+  endOn: [...DEFAULT_ENDING_EVENTS, EVENT.riskLevelChange],
 });
 ```
 
@@ -113,12 +112,14 @@ signals.on(EVENT.sessionRevoked, (event) => {
 | Constant | `EVENT.credentialChange` |
 | Subject | complex: `user` |
 | Members | `credential_type` (required), e.g. `password`, `pin`, `x509`, `fido2-platform`, `fido2-roaming`, `fido-u2f`, `verifiable-credential`, `phone-voice`, `phone-sms`, `app`, or a URI of the transmitter's own (iya-sts: `urn:iya:sts:credential-type:kerberos-key`); `change_type` (required): `create`, `revoke`, `update` or `delete`; `friendly_name`; `x509_issuer`, `x509_serial`; `fido2_aaguid`; the four common ones |
-| Default | requested; ends nothing |
+| Default | requested; **ends every local session of the person** (the next request signs in again) |
+
+To keep the sessions and decide yourself, leave the type out of `endOn`:
 
 ```ts
 signals.on(EVENT.credentialChange, async (event) => {
   const { credential_type, change_type } = event.payload as { credential_type: string; change_type: string };
-  // A password changed elsewhere: ask the person to sign in again here too, but not mid-request.
+  // With credential-change left out of endOn: ask for a new sign-in only when a password changed.
   if (credential_type === 'password' && change_type !== 'create') {
     for (const id of event.sessions) await sessions.markForReauthentication(id);
   }
@@ -132,9 +133,9 @@ signals.on(EVENT.credentialChange, async (event) => {
 | Constant | `EVENT.tokenClaimsChange` |
 | Subject | complex: `user` |
 | Members | `claims` (required): an object of the changed claims and their new values; the four common ones |
-| Default | requested; ends nothing |
+| Default | requested; **ends every local session of the person**, so the next sign-in reads the new claims |
 
-A WS-Federation session holds the claims from sign-in. This tells you they are out of date, for example a group membership or a role.
+A WS-Federation session holds the claims from sign-in. This tells you they are out of date, for example a group membership or a role. With the type left out of `endOn`, a handler can keep the session and mark it instead:
 
 ```ts
 signals.on(EVENT.tokenClaimsChange, async (event) => {
@@ -311,7 +312,7 @@ signals.on(EVENT.accountCredentialChangeRequired, async (event) => {
 | Constant | `EVENT.identifierChanged` |
 | Subject | the OLD identifier: `email` or `phone_number` |
 | Members | `new-value` (optional; **note the hyphen**, the only one in SSF), absent when the identifier was removed |
-| Default | not requested |
+| Default | requested; **ends the local sessions found by the old identifier** |
 
 ```ts
 signals.on(EVENT.identifierChanged, async (event) => {

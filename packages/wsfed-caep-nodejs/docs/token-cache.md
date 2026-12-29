@@ -1,0 +1,111 @@
+# Session state: how it is kept
+
+The library keeps two kinds of state, and no tokens. The **session index** records, for each of the application's sessions, the person and identity provider session it came from, so a Shared Signals event can end it. The **replay cache** records the assertions already accepted. It never holds an access token, a refresh token or an assertion, so there is no refresh to rotate and nothing to bind with DPoP.
+
+Everything on this page is on by default and needs nothing outside the process: no key service, no database, no transmitter, no new setting. The two key-provider options are opt-in, for an application that shares a store between processes.
+
+* TOC
+{:toc}
+
+## Defaults
+
+| What | Default | Option to change it |
+|---|---|---|
+| Entries of the built-in `MemorySessionIndex` | Sealed with AES-256-GCM under a random 32-byte key made when its `MemorySessionStore` is built, held in memory only | `cacheKeyProvider` |
+| Entries of a `StoredSessionIndex` over your own store | Plain JSON, as before, and one warning naming `cacheKeyProvider` | `cacheKeyProvider` (opt-in) |
+| Slot and secondary-index keys (session, person, email, IdP session) | HMAC-SHA-256 under the provider's index key; SHA-256 with no provider | `cacheKeyProvider` |
+| Replay-cache ids given to your `replayCache` | SHA-256 of the identity provider and assertion id | `cacheKeyProvider` on `RelyingParty` (opt-in): HMAC-SHA-256 |
+| Replay-cache ids inside `MemoryReplayCache` | HMAC-SHA-256 under a random key made with the cache | `cacheKeyProvider` |
+| `idleTimeout` | 24 hours (`DEFAULT_IDLE_TIMEOUT`) | milliseconds; `0` is off |
+| `absoluteLifetime` | 30 days (`DEFAULT_ABSOLUTE_LIFETIME`) | milliseconds; `0` is off |
+| `lastUsedAt` write-back | at most once a minute, by compare-and-set | none |
+| Size bound | `MemorySessionStore` 100,000 rows, `MemoryReplayCache` 10,000 ids, checked at the insert | the constructor's `max` |
+| Ending sessions on Shared Signals | only when the application runs a `SignalsReceiver`; with none, nothing changes | `endOn` |
+| Redaction of keys, entries and `ssfClientKey` | on | none |
+| Process hardening (core dumps, locked memory) | not done | none: see *Wiping and dumps* |
+
+## Sealed entries
+
+An entry is the envelope `{ "v": 1, "kid", "nonce", "ct" }`, serialised as JSON with base64url members. `ct` is the AES-256-GCM ciphertext of the entry with its 16-byte tag appended, from `node:crypto`, under a fresh 12-byte random nonce for every write. The additional authenticated data is the 4-byte big-endian length and the UTF-8 bytes of each of `iya-token-cache/v1`, the index's `namespace` (default `wsfed-caep-nodejs/sessions`), the hashed slot and the `kid`. An entry copied to another slot, another store or another key id does not open.
+
+An entry that does not open (tampered, moved, sealed under a key the provider does not hold, or a plain entry written before a key was configured) is treated as no session and deleted. It is never an error the application has to handle.
+
+## Key providers
+
+```ts
+interface CacheKeyProvider {
+  current(): { kid: string; key: Buffer };   // writes use this
+  byId(kid: string): Buffer | undefined;     // a read uses the key its entry names
+  indexKey(): Buffer;                        // keys the slot hashes; keep it stable
+}
+```
+
+- **`RandomCacheKeyProvider`**, the default: a random key and a random index key, made when it is built, never exported or logged. Each `MemorySessionStore` makes one, so several `MemorySessionIndex` instances over one store share it. Nothing sealed with it survives the process, which is right for memory.
+- **`StaticCacheKeyProvider(keys, currentKid, indexKey)`**, opt-in: keys the application holds (32 bytes each, as `Buffer` or base64url), for a store several processes share. Every process gets the same keys. To rotate, add the new key, make it current, and keep the old one until its entries have expired: writes use `current()` and reads the entry's `kid`.
+- **Your own**, opt-in: any object with the three methods, for example over a key service. The service's SDK is your dependency, not the library's.
+
+## Your own store
+
+`StoredSessionIndex` is the session index over any `SessionStore`: a table, Redis, anything with these operations.
+
+```ts
+import { SignalsReceiver, StaticCacheKeyProvider, StoredSessionIndex } from 'wsfed-caep-nodejs';
+
+const sessionIndex = new StoredSessionIndex({
+  store: mySessionTable,                       // implements SessionStore
+  cacheKeyProvider: new StaticCacheKeyProvider({ '2026-12': key }, '2026-12', indexKey),
+});
+const signals = new SignalsReceiver({ transmitter, tls, onEndSessions, sessionIndex });
+```
+
+| `SessionStore` method | What it must do |
+|---|---|
+| `get(slot)` | The row, or undefined. |
+| `put(row)` | Insert or replace, with a version greater than any the slot had. |
+| `delete(slot, expectedVersion?)` | Remove, only while the version is `expectedVersion` when one is given. True when it removed the row. |
+| `find(field, hash)` | The rows whose `person`, `email` or `idpSession` column holds this hash. Index those three columns. |
+| `compareAndSet(slot, expectedVersion, next)` | Optional. Replace only while the version is `expectedVersion`, with a greater version. Without it the index reads, compares and writes: a concurrent writer can win a `lastUsedAt` update (harmless), and in a narrow race the write-back can put back a row a concurrent delete had just removed. Implement it for a store several processes share. |
+
+A row is `{ slot, version, data, person?, email?, idpSession?, notAfter? }`. Only `data` holds the entry; every other column is a hash or a number. `notAfter` is when the entry ends whatever happens, for a store's own clean-up.
+
+A store you supply without `cacheKeyProvider` keeps working as before: entries are plain JSON, slots are SHA-256, and the index logs one warning naming `cacheKeyProvider`. A `SessionIndex` you implement yourself, without `StoredSessionIndex`, is called exactly as before.
+
+## Hashed keys, and upgrading
+
+No store is keyed by the application's session id, the person's subject, their email address or the identity provider's session id. Each is `base64url(HMAC-SHA-256(indexKey, namespace NUL field NUL value))`, or SHA-256 of the same with no provider.
+
+**Upgrading changes the slot keys.** The built-in stores are in memory and start empty anyway. A persistent store written by an earlier version is not found by the new hashes: track each session again at its next sign-in. The replay cache's ids also change, so an assertion accepted just before the upgrade could be accepted once more within its few minutes of validity; restart the application between assertions if that matters.
+
+## Lifetimes, checked at the read
+
+Each entry carries `createdAt` and `lastUsedAt`, and the assertion's `expiresAt` when it had one. An entry past any of them is deleted and reported as no session, by `has()` (`receiver.isTracked()`), `take()` and every lookup an event makes. Nothing runs on a timer; the size bound stays at the insert.
+
+- **`idleTimeout`** (default 24 hours): the time since `has()` last found the entry. `has()` writes `lastUsedAt` back at most once a minute, by compare-and-set against the version it read, so reads stay cheap and a lost race changes nothing.
+- **`absoluteLifetime`** (default 30 days): the time since the entry was written.
+
+**A session that has expired from the index is no longer found by an event.** Call `receiver.isTracked(sessionId)` on each request and treat false as signed out, or set `idleTimeout` and `absoluteLifetime` to at least your own session's lifetime (or `0`).
+
+## Revocation on Shared Signals
+
+When the application runs a `SignalsReceiver`, these events end the matching sessions by default (`DEFAULT_ENDING_EVENTS`): the receiver calls `onEndSessions`, then removes them from the index, through the store, so every process sharing it sees the change.
+
+| Event | Sessions ended |
+|---|---|
+| CAEP `session-revoked` | those started from the IdP session it names; every session of the person when it names none |
+| CAEP `credential-change`, `token-claims-change` | every session of the person |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person |
+| RISC `identifier-changed` | every session found by the old identifier |
+
+`endOn` replaces the list. With no receiver, none of this happens and nothing else changes. [Handling CAEP and RISC events](signals.md) describes each event.
+
+## Redaction
+
+`util.inspect`, `JSON.stringify` and `String()` of a key provider, a `MemorySessionStore`, a session index and a `MemoryReplayCache` show only the class name. A resolved configuration shows `ssfClientKey: '[redacted]'`; `config.ssfClientKey` still reads the PEM. No log line or error message of the library carries a key, a session id or an entry.
+
+## Wiping and dumps
+
+JavaScript cannot wipe memory reliably: strings cannot be overwritten and the collector may copy anything. The library zeroes the plaintext buffers it encrypts and decrypts, and `destroy()` on a provider zeroes its keys, as best effort only. The library changes nothing about the process. To keep keys out of core dumps, run the process with core dumps off (`ulimit -c 0`, or `LimitCORE=0` in a systemd unit) and without swap, or in a container that has neither.
+
+## Concurrency
+
+The built-in stores are synchronous, so each operation is atomic within the process. `take()` deletes by version, so two takers of one session (a sign-out and an event, or two processes) never both get it. The tests start parallel callers together across many rounds, over two indexes sharing one store, with sign-outs racing events and write-backs.

@@ -106,7 +106,7 @@ Every sign-in response:
 - **The assertion's signature, always required**, against the identity provider's own certificates from its metadata, never against a certificate the message carries. In WS-Federation the response around the assertion is not signed, so the assertion's signature is the only one. The methods, and the key each needs, are under [Signature algorithms](../../docs/algorithms.md#signature-algorithms). It must be an enveloped signature of the assertion: one reference, to its ID, with only the enveloped and canonicalization transforms.
 - **What was signed is what is read.** Once the signature verifies, the assertion is parsed from the XML that was signed, so a forged element beside it is not seen.
 - **The assertion**: the identity provider as Issuer; a bearer `SubjectConfirmation` that has not expired, has no `NotBefore`, and has no `InResponseTo` (there was no AuthnRequest; one that answers a SAML request belongs to a SAML Web SSO exchange, not to this one) and whose `Recipient`, if the identity provider sets one, is the reply URL; `Conditions` in their time window; this realm in every `AudienceRestriction`; an `AuthnStatement`, its `SessionNotOnOrAfter` not passed.
-- **Once only**: the assertion's ID is remembered until it could no longer be presented. The default `MemoryReplayCache` is one process's. Give `RelyingParty` a shared `replayCache` when the application runs several.
+- **Once only**: the assertion's ID is remembered until it could no longer be presented, as a hash, never as given. The default `MemoryReplayCache` is one process's. Give `RelyingParty` a shared `replayCache` when the application runs several. [Session state](docs/token-cache.md) says what is hashed with what.
 
 ## Signature and encryption algorithms
 
@@ -158,9 +158,10 @@ await signals.untrack(session.id);
   - their email address (the `emailaddress` claim, among others);
   - the IdP session, the assertion's `SessionIndex`, which is the session id a CAEP event names.
 
-  A `session-revoked` naming an IdP session ends only the local sessions started from it. An account event (`account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked`) ends all of the person's local sessions. `endOn` changes which types end sessions; every event also goes to the `on(type)` handlers.
+  A `session-revoked` naming an IdP session ends only the local sessions started from it. `credential-change`, `token-claims-change` and an account event (`account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked`, `identifier-changed`) end all of the person's local sessions. `endOn` changes which types end sessions; every event also goes to the `on(type)` handlers.
 - **Handlers, one per event type.** `on(EVENT.x, handler)` for any of CAEP's eight and RISC's fourteen types (`EVENT`, `CAEP_EVENTS`, `RISC_EVENTS`), or `'*'` for all. Handlers run after the SET is verified and before it is acknowledged. One that throws is logged, and the SET is still acknowledged. **[Handling CAEP and RISC events](docs/signals.md)** lists every type, its members, its default and a handler for each.
-- **Several processes.** The default `MemorySessionIndex` is one process's memory. Give every process the same `sessionIndex` (a table, Redis), and run the receiver in one of them, so an event ends sessions wherever they were created.
+- **Several processes.** The default `MemorySessionIndex` is one process's memory. Give every process the same `sessionIndex` (a `StoredSessionIndex` over a table or Redis, with a `cacheKeyProvider` every process holds), and run the receiver in one of them, so an event ends sessions wherever they were created.
+- **Session state.** The index's entries are sealed with AES-256-GCM (by default under a random key held in memory), keyed by hashes, and end after `idleTimeout` (24 hours) or `absoluteLifetime` (30 days); call `isTracked()` on each request. **[Session state: how it is kept](docs/token-cache.md)** lists every option and default.
 - **Authentication.** Use `tls.cert`/`tls.key` (mutual TLS), or `headers()` to supply an `authorization` header for a transmitter that wants a token.
 
 ## Concurrency and sharing
@@ -169,7 +170,7 @@ Make one `RelyingParty` and one `SignalsReceiver` when the application starts, a
 
 - **`RelyingParty`** may serve any number of concurrent sign-ins. `login()` and `handleReply()` keep no per-person state on the object; what belongs to one browser (the request `id`) is the caller's to keep with that browser, and `handleReply()` checks it. Its replay cache records an assertion once, so of any number of concurrent replies carrying one assertion exactly one is accepted. A `ReplayCache` of your own must keep that: `checkAndRecord` is atomic.
 - **`SignalsReceiver`** may be shared by every request: `track()` and `untrack()` from any number of sign-ins and sign-outs at once. Add Subject and Remove Subject for one person run one at a time, each deciding from the session index as it is at its turn, so the stream follows whether the person still has a session here. `start()` is re-entrant (concurrent calls share one start), `stop()` during a start wins, and `stop()` then `start()` while a poll is in flight leaves one poll loop. Sessions tracked before `start()` get their Add Subject when it starts.
-- **`MemorySessionIndex` and `MemoryReplayCache`** are one process's memory, safe under concurrent use within that process. Several processes need one shared index and replay cache (a table, Redis); a `SessionIndex` of your own is called concurrently and must tolerate it.
+- **`MemorySessionIndex` and `MemoryReplayCache`** are one process's memory, safe under concurrent use within that process; several `MemorySessionIndex` instances may share one `MemorySessionStore`. Several processes need one shared index and replay cache (a table, Redis); a `SessionIndex` of your own is called concurrently and must tolerate it.
 - **Per browser, never shared:** the `WsFedLogin` a sign-in resolves to, and the request `id` kept until the browser returns. Keep each in that browser's own session; never in a process-wide "current user".
 
 The tests named `concurrency:` hold these, and the demo's: many people signing in at once in separate browsers, two sign-ins finishing at once in one browser (both kept when it already has an account; one kept and nothing left of the other when it has none), account sets that never join across browsers, one assertion presented many times at once, the stores under concurrent use, a session-revoked event about one person leaving another signed in, and the receiver's start, stop and subject calls.
@@ -192,7 +193,7 @@ npx wsfed-caep-nodejs metadata --config wsfed.json --out rp-metadata.xml
 | | |
 |---|---|
 | `RelyingParty.fromFile(path, overrides?, options?)` | Read a JSON configuration (paths relative to it) and load the IdP metadata. |
-| `RelyingParty.create(config, { baseDir?, replayCache? })` | The same from an object. |
+| `RelyingParty.create(config, { baseDir?, replayCache?, cacheKeyProvider? })` | The same from an object. `cacheKeyProvider` (opt-in) keys the hash a shared `replayCache` is given. |
 | `rp.login({ relayState?, forceAuthn?, freshness?, authenticationMethod?, homeRealm?, params? })` | A `wsignin1.0` request: `{ id, url, wctx }`. Redirect to `url`; keep `id`. `params` adds query parameters of the identity provider's own (e.g. `login_hint`). |
 | `rp.handleReply({ method, url, body? }, { requestId? })` | Validate the sign-in response; resolves to a `WsFedLogin`. `body` is the raw form text or a parsed object. |
 | `rp.isSignOutCleanup({ method, url, body? })` | Whether the request is `wsignoutcleanup1.0` (or `wsignout1.0`). |
@@ -200,7 +201,9 @@ npx wsfed-caep-nodejs metadata --config wsfed.json --out rp-metadata.xml
 | `rp.metadata()` | This relying party's federation metadata. |
 | `rp.refreshMetadata()` | Read the IdP metadata again (a key rollover). |
 | `rp.idp`, `rp.config` | What was read. |
-| `MemoryReplayCache`, `ReplayCache` | The default replay cache, and the interface for a shared one (`checkAndRecord(id, expiresAt)`). |
+| `MemoryReplayCache`, `ReplayCache` | The default replay cache, and the interface for a shared one (`checkAndRecord(id, expiresAt)`; `id` is a hash). |
+| `MemorySessionIndex`, `MemorySessionStore`, `StoredSessionIndex`, `SessionStore` | The session index: in memory, or over a store of your own. Options `cacheKeyProvider`, `idleTimeout`, `absoluteLifetime`, `namespace`. [Session state](docs/token-cache.md). |
+| `CacheKeyProvider`, `RandomCacheKeyProvider`, `StaticCacheKeyProvider` | Where the session state's keys come from: a random in-memory key by default, or keys every process holds. |
 | `WsFedError` | Every failure. |
 
 `WsFedLogin`: `nameId`, `nameIdFormat`, `nameQualifier`, `spNameQualifier`, `sessionIndex`, `sessionNotOnOrAfter`, `authnInstant`, `authnContextClassRef`, `attributes` (claim URI → values), `attributeFriendlyNames`, `issuer`, `realm`, `requestId`, `relayState`, `trustVersion` (`'2005/02'` or `'1.3'`), `encrypted`, `assertionId`, `notOnOrAfter`.

@@ -235,7 +235,22 @@ export function resolveConfig(config: WsFedConfig, baseDir = process.cwd()): Res
     if (typeof section.assertionKey === 'string') section.assertionKey = assertionKeyPath(section.assertionKey, baseDir);
     out.pep = section;
   }
+  hideSecrets(out);
   return out;
+}
+
+/**
+ * The client key PEM stays readable as `config.ssfClientKey`, and is shown as `[redacted]` by
+ * util.inspect, JSON.stringify and String().
+ */
+function hideSecrets(out: ResolvedConfig): void {
+  const shown = (): Record<string, unknown> => ({ ...out, ...(out.ssfClientKey !== undefined ? { ssfClientKey: '[redacted]' } : {}) });
+  Object.defineProperty(out, 'toJSON', { value: shown, enumerable: false });
+  Object.defineProperty(out, 'toString', { value: () => '[ResolvedConfig]', enumerable: false });
+  Object.defineProperty(out, Symbol.for('nodejs.util.inspect.custom'), {
+    value: (_depth: number, options: object, inspect: (v: unknown, o: object) => string) => inspect(shown(), options),
+    enumerable: false,
+  });
 }
 
 function ssfText(ssf: Record<string, unknown>, name: string): string | undefined {

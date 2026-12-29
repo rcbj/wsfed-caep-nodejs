@@ -8,7 +8,9 @@ clustering off and no request workers, unless IYA_STS_URL is already set.
 Registers the demo by running the install script,
 `node scripts/configure-iya-sts.ts`, inside the demo image, signs in through the
 demo, emits a credential-change and a session-revoked event, and requires the
-demo's /live-status to show both. The second one also ends the local session.
+demo's /live-status to show both. Each ends the local session (credential-change
+is one of the library's default ending events); after the first the script signs
+in again.
 
 The trust chain goes in the way a user's does. The script copies this
 checkout to a scratch build context (without .git, node_modules, dist or
@@ -991,13 +993,23 @@ def main():
         token = mint_admin(client, sts_origin, secret)
         session_id = session_id_for(client, sts_origin, token, username)
         emit(client, sts_origin, token, session_id, "credential-change")
-        wait_for(
+        # The receiver ends the matched sessions before its handlers record the event, so once
+        # the event shows, signedIn says whether it ended the session.
+        changed = wait_for(
             driver,
-            lambda row: row.get("signedIn") is True and any(
-                item.get("type") == CREDENTIAL_CHANGE for item in row.get("events") or []
-            ),
-            "credential-change while still signed in",
+            lambda row: any(item.get("type") == CREDENTIAL_CHANGE for item in row.get("events") or []),
+            "credential-change",
         )
+        credential_change_ended = changed.get("signedIn") is False
+        if credential_change_ended:
+            driver.sign_in()
+            wait_for(
+                driver,
+                lambda row: row.get("signedIn") is True and "polling" in str(row.get("receiver") or ""),
+                "a signed-in demo again after credential-change",
+            )
+            token = mint_admin(client, sts_origin, secret)
+            session_id = session_id_for(client, sts_origin, token, username)
         emit(client, sts_origin, token, session_id, "session-revoked")
         finished = wait_for(
             driver,
@@ -1012,6 +1024,7 @@ def main():
             "idpCaInImage": True,
             "trustChain": f"demo/{made['idp_ca']}, baked into the demo image",
             "events": finished.get("events"),
+            "credentialChangeEnded": credential_change_ended,
             "ssfClientCertificate": made["ssfClientCertificate"],
         }
         if pep:

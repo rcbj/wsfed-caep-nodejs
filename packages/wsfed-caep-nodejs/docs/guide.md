@@ -156,7 +156,7 @@ The identity provider must also let one browser hold several sessions. Otherwise
 
 ## 9. Several processes
 
-The replay cache remembers accepted assertion IDs in one process's memory, and the Shared Signals session index likewise. Behind a load balancer, give every process one shared replay cache (and one shared `sessionIndex`, with the receiver running in a single process): anything with an atomic set-if-absent and an expiry.
+The replay cache remembers accepted assertion IDs in one process's memory, and the Shared Signals session index likewise. Behind a load balancer, give every process one shared replay cache (and one shared `sessionIndex`, with the receiver running in a single process): anything with an atomic set-if-absent and an expiry. The replay cache is given a SHA-256 hash, not the assertion id. For the session index, use `StoredSessionIndex` over your store with a `cacheKeyProvider` every process holds, so its entries are sealed; [Session state: how it is kept](token-cache.md) has the store interface and every default.
 
 ```ts
 const rp = await RelyingParty.fromFile('wsfed.json', {}, {
