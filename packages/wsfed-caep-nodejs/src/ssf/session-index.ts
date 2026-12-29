@@ -173,7 +173,7 @@ export interface SessionIndexOptions {
    * its own random key; for any other store, none (entries plain JSON, slots SHA-256, one warning).
    */
   cacheKeyProvider?: CacheKeyProvider | undefined;
-  /** An entry not read by `has()` for this long is no session (milliseconds). Default 24 h; 0 is off. */
+  /** Opt-in: an entry not read by `has()` for this long is no session (milliseconds). Default 0, off. */
   idleTimeout?: number | undefined;
   /** An entry older than this is no session (milliseconds). Default 30 days; 0 is off. */
   absoluteLifetime?: number | undefined;
@@ -185,7 +185,8 @@ export interface SessionIndexOptions {
   now?: (() => number) | undefined;
 }
 
-export const DEFAULT_IDLE_TIMEOUT = 24 * 3600_000;
+/** Off: an index entry has no idle timeout unless `idleTimeout` sets one. */
+export const DEFAULT_IDLE_TIMEOUT = 0;
 export const DEFAULT_ABSOLUTE_LIFETIME = 30 * 24 * 3600_000;
 /** `lastUsedAt` is written back at most this often. */
 const TOUCH_MS = 60_000;
@@ -252,15 +253,12 @@ class IndexCore {
     };
   }
 
-  /**
-   * The live entry in a row, or undefined (and the row deleted) when it does not open or has ended.
-   * `anyAge` keeps an entry past its lifetimes: a lookup made for a revocation must still find it.
-   */
-  #read(row: SessionRow, now: number, drop = true, anyAge = false): Entry | undefined {
+  /** The live entry in a row, or undefined (and the row deleted) when it does not open or has ended. */
+  #read(row: SessionRow, now: number, drop = true): Entry | undefined {
     const e = this.#decode(row);
-    const live = e && (anyAge || (!(e.expiresAt !== undefined && e.expiresAt <= now)
+    const live = e && !(e.expiresAt !== undefined && e.expiresAt <= now)
       && !(this.#absolute && e.createdAt + this.#absolute <= now)
-      && !(this.#idle && e.lastUsedAt + this.#idle <= now)));
+      && !(this.#idle && e.lastUsedAt + this.#idle <= now);
     if (live) return e;
     if (drop) quietly(this.#store.delete(row.slot, row.version));
     return undefined;
@@ -305,7 +303,7 @@ class IndexCore {
       const now = this.#now();
       const e = this.#read(row, now);
       if (!e) return false;
-      if (now - e.lastUsedAt >= TOUCH_MS) quietly(this.#touch(row, { ...e, lastUsedAt: now }));
+      if (this.#idle && now - e.lastUsedAt >= TOUCH_MS) quietly(this.#touch(row, { ...e, lastUsedAt: now }));
       return true;
     });
   }
@@ -338,19 +336,14 @@ class IndexCore {
     });
   }
 
-  /**
-   * The sessions a revocation names. An entry past its lifetimes is STILL returned: it is no session
-   * to `has()`, but the application's own session may outlive it (an application that never calls
-   * `isTracked()`), and a revocation must reach that session. It is deleted when the receiver
-   * forgets it after `onEndSessions`, so it is reached once. An entry that does not open is deleted.
-   */
+  /** The live sessions whose `field` is `value`. An ended entry, or one that does not open, is deleted. */
   find(field: SessionField, value: string): Maybe<string[]> {
     const hash = this.#hash(field, value)!;
     return then(this.#store.find(field, hash), (rows) => {
       const now = this.#now();
       const out: string[] = [];
       for (const row of rows) {
-        const e = this.#read(row, now, true, true);
+        const e = this.#read(row, now);
         if (e && e[field] === value) out.push(e.localId);
       }
       return out;

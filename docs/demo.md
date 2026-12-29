@@ -56,7 +56,7 @@ Sign in, then do one of these at iya-sts and watch the demo's tab:
 
 - **Sign out** of iya-sts, or end the session on **Monitoring → Sessions**: CAEP `session-revoked` names that IdP session (the assertion's `SessionIndex`), and the demo session started from it ends. iya-sts names its sign-on session rather than the assertion's `SessionIndex`, so the demo then ends the sessions of the person the event names, and nobody else's.
 - **Disable** the user on their **Directory → Users** page: RISC `account-disabled` ends every demo session of that person.
-- **Change the user's password**: CAEP `credential-change` is listed on the page, and ends the user's sessions here (`endOn` decides which events end sessions).
+- **Change the user's password**: CAEP `credential-change` is listed on the page, and ends nothing (`endOn` decides which events end sessions).
 
 ## The container
 

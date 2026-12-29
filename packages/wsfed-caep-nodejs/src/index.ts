@@ -51,5 +51,5 @@ export type {
 } from './ssf/session-index.ts';
 export { RandomCacheKeyProvider, StaticCacheKeyProvider } from './cache-crypto.ts';
 export type { CacheKey, CacheKeyProvider } from './cache-crypto.ts';
-export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
+export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, MORE_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
 export type { SubjectRef } from './ssf/events.ts';

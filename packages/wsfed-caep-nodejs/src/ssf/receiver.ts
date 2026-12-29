@@ -81,9 +81,9 @@ export interface SignalsReceiverOptions {
   /** The event types to ask for. Default: CAEP's session and credential events and RISC's account events. */
   eventsRequested?: readonly string[];
   /**
-   * The event types that END the matching local sessions. Default `DEFAULT_ENDING_EVENTS`: CAEP
-   * session-revoked, credential-change and token-claims-change; RISC account-disabled, account-purged,
-   * credential-compromise, sessions-revoked and identifier-changed.
+   * The event types that END the matching local sessions. Default `DEFAULT_ENDING_EVENTS`:
+   * session-revoked, account-disabled, account-purged, credential-compromise, sessions-revoked.
+   * `MORE_ENDING_EVENTS` (credential-change, token-claims-change, identifier-changed) is opt-in.
    */
   endOn?: readonly string[];
   /** Called with the local sessions an event ends. End them in the application's session store. */
@@ -305,7 +305,7 @@ export class SignalsReceiver {
       const mine = all.find((s) => s?.delivery?.method === POLL_METHOD && s.stream_id);
       if (mine) return await this.#withRequestedEvents(mine, endpoint);
     } else if (listed.status !== 404) {
-      throw new WsFedError('ssf', `listing the streams at ${endpoint} answered ${listed.status}: ${JSON.stringify(listed.json).slice(0, 300)}`);
+      throw new WsFedError('ssf', `listing the streams at ${endpoint} answered ${listed.status}: ${errorName(listed.json)}`);
     }
     const created = await this.#call('POST', endpoint, {
       delivery: { method: POLL_METHOD },
@@ -314,7 +314,7 @@ export class SignalsReceiver {
     });
     const s = created.json as StreamConfig;
     if (created.status !== 200 && created.status !== 201 || !s?.stream_id) {
-      throw new WsFedError('ssf', `creating a stream at ${endpoint} answered ${created.status}: ${JSON.stringify(created.json).slice(0, 300)}`);
+      throw new WsFedError('ssf', `creating a stream at ${endpoint} answered ${created.status}: ${errorName(created.json)}`);
     }
     return s;
   }
@@ -337,7 +337,7 @@ export class SignalsReceiver {
         if (!next.delivery && found.delivery) next.delivery = found.delivery;
         return next;
       }
-      this.#o.log.error(`ssf: adding ${missing.join(', ')} to stream ${found.stream_id} answered ${updated.status}: ${JSON.stringify(updated.json).slice(0, 300)}`);
+      this.#o.log.error(`ssf: adding ${missing.join(', ')} to stream ${found.stream_id} answered ${updated.status}: ${errorName(updated.json)}`);
     } catch (err) {
       this.#o.log.error(`ssf: adding ${missing.join(', ')} to stream ${found.stream_id} failed: ${(err as Error).message}`);
     }
@@ -454,7 +454,7 @@ export class SignalsReceiver {
     if (r.status !== 200) {
       this.#ack.unshift(...ack);
       Object.assign(this.#errs, setErrs);
-      throw new WsFedError('ssf', `the poll answered ${r.status}: ${JSON.stringify(r.json).slice(0, 300)}`);
+      throw new WsFedError('ssf', `the poll answered ${r.status}: ${errorName(r.json)}`);
     }
     const body = (r.json ?? {}) as { sets?: Record<string, string>; moreAvailable?: boolean };
     for (const [jti, token] of Object.entries(body.sets ?? {})) {
@@ -608,7 +608,7 @@ export class SignalsReceiver {
         else this.#subjects.removed += 1;
         return;
       }
-      const line = `ssf: ${what} a subject (${subject.format}) on stream ${streamId} answered ${outcome.status}: ${JSON.stringify(outcome.json).slice(0, 300)}`;
+      const line = `ssf: ${what} a subject (${subject.format}) on stream ${streamId} answered ${outcome.status}: ${errorName(outcome.json)}`;
       if (outcome.status >= 400 && outcome.status < 500) this.#subjects.refused += 1;
       else this.#subjects.failed += 1;
       this.#subjects.lastError = line;
@@ -650,6 +650,16 @@ function eventNames(value: unknown): string[] | undefined {
 }
 
 /** The subject identifier events about this session's person carry: `iss_sub`, else `email`. */
+/**
+ * What an error answer says, for a message or a log line: its `err` or `error` code when that is a
+ * short token, else nothing. Never the body itself, which may echo a credential or a subject.
+ */
+function errorName(json: unknown): string {
+  const o = json && typeof json === 'object' ? json as Record<string, unknown> : {};
+  const code = typeof o.err === 'string' ? o.err : typeof o.error === 'string' ? o.error : '';
+  return /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? code : '(no error code)';
+}
+
 function subjectForSession(session: TrackedSession, issuer: string): Record<string, string> | undefined {
   if (session.person && issuer) return { format: 'iss_sub', iss: issuer, sub: session.person };
   if (session.email) return { format: 'email', email: session.email };

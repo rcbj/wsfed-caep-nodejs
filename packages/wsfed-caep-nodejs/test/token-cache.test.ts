@@ -229,21 +229,22 @@ describe('token cache: lifetimes at the read', () => {
     assert.equal(await off.has('local-o'), true);
   });
 
-  it('defaults to 24 hours idle and 30 days absolute', () => {
+  it('defaults to no idle timeout and a 30-day absolute lifetime', () => {
     let now = 0;
     const index = new MemorySessionIndex({ now: () => now });
     index.add(session('x'));
-    now += 24 * 3600_000 - 1;
-    assert.equal(index.has('local-x'), true);
-    now += 24 * 3600_000;
+    now += 30 * 24 * 3600_000 - 1;
+    assert.equal(index.has('local-x'), true, 'never read for 30 days, still there');
+    now += 1;
     assert.equal(index.has('local-x'), false);
-    index.add(session('y'));
-    for (let day = 0; day < 30; day++) {
-      now += 23 * 3600_000;
-      index.has('local-y');
-    }
-    now += 21 * 24 * 3600_000 - 30 * 23 * 3600_000 + 9 * 24 * 3600_000;
-    assert.equal(index.has('local-y'), false);
+  });
+
+  it('the memory index answers synchronously, never with a Promise', () => {
+    const index = new MemorySessionIndex();
+    const results = [index.add(session('s')), index.has('local-s'), index.byPerson('urn:uuid:person-s'), index.byEmail('person-s@example.com'), index.byIdpSession('idp-s'), index.take('local-s'), index.remove('local-s')];
+    for (const r of results) assert.ok(!(r instanceof Promise));
+    assert.equal(results[1], true);
+    assert.equal(index.has('local-s'), false);
   });
 
   it('an assertion\'s own end still ends the entry', () => {
@@ -256,7 +257,7 @@ describe('token cache: lifetimes at the read', () => {
   it('writes lastUsedAt back at most once a minute, by compare-and-set', async () => {
     let now = 5_000_000;
     const store = new TableStore();
-    const index = new StoredSessionIndex({ store, cacheKeyProvider: new RandomCacheKeyProvider(), now: () => now });
+    const index = new StoredSessionIndex({ store, cacheKeyProvider: new RandomCacheKeyProvider(), idleTimeout: 3600_000, now: () => now });
     await index.add(session('w'));
     for (let i = 0; i < 100; i++) {
       now += 1000;
@@ -306,7 +307,7 @@ describe('token cache: concurrency', () => {
   it('sign-out racing a lastUsedAt write-back still removes the session', async () => {
     let now = 0;
     const store = new TableStore();
-    const index = new StoredSessionIndex({ store, cacheKeyProvider: new RandomCacheKeyProvider(), now: () => now });
+    const index = new StoredSessionIndex({ store, cacheKeyProvider: new RandomCacheKeyProvider(), idleTimeout: 3600_000, now: () => now });
     for (let round = 0; round < 40; round++) {
       await index.add(session(`race${round}`));
       now += 120_000;
@@ -387,5 +388,42 @@ describe('token cache: redaction and wiping', () => {
     assert.throws(() => new StaticCacheKeyProvider({ a: randomBytes(16) }, 'a', key()), /32 bytes/);
     assert.throws(() => new StaticCacheKeyProvider({ a: key() }, 'b', key()), /no cache key named b/);
     assert.throws(() => new MemorySessionIndex({ idleTimeout: -1 }), /idleTimeout/);
+  });
+});
+
+describe('token cache: error messages', () => {
+  it('a refusal from the transmitter names its status and error code, never its body', async () => {
+    const http = await import('node:http');
+    const { SignalsReceiver, WsFedError } = await import('../src/index.ts');
+    let base = '';
+    const server = http.createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/.well-known/ssf-configuration') {
+        res.end(JSON.stringify({ issuer: base, jwks_uri: `${base}/jwks`, configuration_endpoint: `${base}/ssf/stream`, delivery_methods_supported: ['urn:ietf:rfc:8936'] }));
+        return;
+      }
+      if (req.url === '/jwks') {
+        res.end(JSON.stringify({ keys: [] }));
+        return;
+      }
+      res.statusCode = 403;
+      res.end(JSON.stringify({ err: 'access_denied', description: 'token Bearer S3CRET-IN-BODY refused for alice@example.com' }));
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
+    const logged: string[] = [];
+    const log = { info: (m: string) => { logged.push(m); }, warn: (m: string) => { logged.push(m); }, error: (m: string) => { logged.push(m); } };
+    const r = new SignalsReceiver({ transmitter: base, onEndSessions: () => {}, log, pollIntervalMs: 60_000 });
+    try {
+      const err = await r.start().then(() => undefined, (e: unknown) => e);
+      const shown = [String(err), (err as Error | undefined)?.message ?? '', inspect(err), ...logged].join('\n');
+      assert.ok(err instanceof WsFedError, String(err));
+      assert.match((err as Error).message, /403: access_denied/);
+      assert.ok(!shown.includes('S3CRET') && !shown.includes('alice@'), shown);
+      assert.ok(!Object.keys(err as object).includes('response') && !Object.keys(err as object).includes('body'));
+    } finally {
+      r.stop();
+      await new Promise<void>((done) => server.close(() => done()));
+    }
   });
 });

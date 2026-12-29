@@ -16,11 +16,11 @@ Everything on this page is on by default and needs nothing outside the process: 
 | Slot and secondary-index keys (session, person, email, IdP session) | HMAC-SHA-256 under the provider's index key; SHA-256 with no provider | `cacheKeyProvider` |
 | Replay-cache ids given to your `replayCache` | SHA-256 of the identity provider and assertion id | `cacheKeyProvider` on `RelyingParty` (opt-in): HMAC-SHA-256 |
 | Replay-cache ids inside `MemoryReplayCache` | HMAC-SHA-256 under a random key made with the cache | `cacheKeyProvider` |
-| `idleTimeout` | 24 hours (`DEFAULT_IDLE_TIMEOUT`) | milliseconds; `0` is off |
+| `idleTimeout` | off (`DEFAULT_IDLE_TIMEOUT` is `0`) | opt-in: milliseconds |
 | `absoluteLifetime` | 30 days (`DEFAULT_ABSOLUTE_LIFETIME`) | milliseconds; `0` is off |
 | `lastUsedAt` write-back | at most once a minute, by compare-and-set | none |
 | Size bound | `MemorySessionStore` 100,000 rows, `MemoryReplayCache` 10,000 ids, checked at the insert | the constructor's `max` |
-| Ending sessions on Shared Signals | only when the application runs a `SignalsReceiver`; with none, nothing changes. An event reaches an entry past its lifetimes too, once | `endOn` |
+| Ending sessions on Shared Signals | only when the application runs a `SignalsReceiver`; with none, nothing changes. The five `DEFAULT_ENDING_EVENTS`, as before | `endOn`; `MORE_ENDING_EVENTS` is opt-in |
 | Redaction of keys, entries and `ssfClientKey` | on | none |
 | Process hardening (core dumps, locked memory) | not done | none: see *Wiping and dumps* |
 
@@ -80,21 +80,21 @@ No store is keyed by the application's session id, the person's subject, their e
 
 Each entry carries `createdAt` and `lastUsedAt`, and the assertion's `expiresAt` when it had one. An entry past any of them is deleted and reported as no session by `has()` (`receiver.isTracked()`, and so `decideSession()`) and by `take()`. Nothing runs on a timer; the size bound stays at the insert.
 
-- **`idleTimeout`** (default 24 hours): the time since `has()` last found the entry. `has()` writes `lastUsedAt` back at most once a minute, by compare-and-set against the version it read, so reads stay cheap and a lost race changes nothing.
+- **`idleTimeout`** (default off; opt-in): the time since `has()` last found the entry. While it is on, `has()` writes `lastUsedAt` back at most once a minute, by compare-and-set against the version it read, so reads stay cheap and a lost race changes nothing.
 - **`absoluteLifetime`** (default 30 days): the time since the entry was written.
 
-**A lifetime never weakens revocation.** A lookup made for a Shared Signals event (by subject, IdP session or email) still returns an entry past its lifetimes, so `onEndSessions` is called for it, and the receiver then deletes it: an application whose own session outlives the index entry, or that never calls `isTracked()`, still has that session ended, exactly once. Only `isTracked()` treats an expired entry as no session (and deletes it then); call it on each request and treat false as signed out.
+An expired entry is deleted at every read, the lookups an event makes included, so an event does not find it. Keep `absoluteLifetime` at least as long as your own sessions (or `0`), and call `isTracked()` on each request, treating false as signed out.
 
 ## Revocation on Shared Signals
 
-When the application runs a `SignalsReceiver`, these events end the matching sessions by default (`DEFAULT_ENDING_EVENTS`): the receiver calls `onEndSessions`, then removes them from the index, through the store, so every process sharing it sees the change.
+When the application runs a `SignalsReceiver`, these events end the matching sessions (`DEFAULT_ENDING_EVENTS`, unchanged, by default; the opt-in rows with `endOn: [...DEFAULT_ENDING_EVENTS, ...MORE_ENDING_EVENTS]`): the receiver calls `onEndSessions`, then removes them from the index, through the store, so every process sharing it sees the change.
 
 | Event | Sessions ended |
 |---|---|
 | CAEP `session-revoked` | those started from the IdP session it names; every session of the person when it names none |
-| CAEP `credential-change`, `token-claims-change` | every session of the person |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person |
-| RISC `identifier-changed` | every session found by the old identifier |
+| Opt-in (`MORE_ENDING_EVENTS`): CAEP `credential-change`, `token-claims-change` | every session of the person |
+| Opt-in (`MORE_ENDING_EVENTS`): RISC `identifier-changed` (also add it to `eventsRequested`) | every session found by the old identifier |
 
 `endOn` replaces the list. With no receiver, none of this happens and nothing else changes. [Handling CAEP and RISC events](signals.md) describes each event.
 

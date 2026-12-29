@@ -355,7 +355,7 @@ describe('concurrency: the demo with many browsers', () => {
   it('concurrency: the events /live-status lists stay bounded', async () => {
     const b = new Browser();
     await signIn(b, 'kim');
-    for (let i = 0; i < 130; i++) queueSet(stub, EVENT.assuranceLevelChange, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:kim' }, { namespace: 'NIST-AAL', current_level: 'nist-aal2' });
+    for (let i = 0; i < 130; i++) queueSet(stub, EVENT.credentialChange, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:kim' }, { credential_type: 'password', change_type: 'update' });
     await until('the events to be delivered', async () => stub.queue.size === 0, 10_000);
     await sleep(100);
     const events = (await liveStatus(b)).events;

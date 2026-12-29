@@ -10,7 +10,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MemorySessionIndex, MemorySessionStore, RISC_EVENTS, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
+import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RISC_EVENTS, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -118,8 +118,8 @@ describe('the Shared Signals receiver', () => {
 
     // CAEP session-revoked naming alice's first IdP session ends only L-a1.
     const j1 = set(stub, EVENT.sessionRevoked, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:alice' }, session: { format: 'opaque', id: 'IDP-A1' } });
-    // CAEP assurance-level-change about bob ends nothing; it is handed to the handler.
-    const j2 = set(stub, EVENT.assuranceLevelChange, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' } }, { namespace: 'NIST-AAL', current_level: 'nist-aal1', previous_level: 'nist-aal2', change_direction: 'decrease' });
+    // CAEP credential-change about bob ends nothing; it is handed to the handler.
+    const j2 = set(stub, EVENT.credentialChange, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:bob' } }, { credential_type: 'password', change_type: 'update' });
     await r.pollOnce();
     assert.deepEqual(ended, [['L-a1']]);
     assert.equal(seen.find((e) => e.jti === j2)?.ended, false);
@@ -164,23 +164,35 @@ describe('the Shared Signals receiver', () => {
     for (const j of [forged, misaddressed, foreign]) assert.ok(j in stub.errs, `${j} reported`);
   });
 
+  it('the default ending and requested events are exactly the earlier ones; three more are opt-in', () => {
+    assert.deepEqual([...DEFAULT_ENDING_EVENTS], [EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked]);
+    assert.deepEqual([...DEFAULT_EVENTS_REQUESTED], [
+      EVENT.sessionRevoked, EVENT.credentialChange, EVENT.assuranceLevelChange, EVENT.tokenClaimsChange,
+      EVENT.accountDisabled, EVENT.accountEnabled, EVENT.accountPurged, EVENT.credentialCompromise,
+      EVENT.sessionsRevoked, EVENT.accountCredentialChangeRequired,
+    ]);
+    assert.deepEqual([...MORE_ENDING_EVENTS], [EVENT.credentialChange, EVENT.tokenClaimsChange, EVENT.identifierChanged]);
+  });
+
   it('each revoking event removes exactly the named sessions, seen through a second index over the same store', async () => {
     const quiet = { info() {}, warn() {}, error() {} };
     const user = (who: string) => ({ format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${who}` } });
-    const cases: Array<{ type: string; subject: (who: string) => object; ends: (who: string) => string[] }> = [
+    const cases: Array<{ type: string; subject: (who: string) => object; ends: (who: string) => string[]; more?: boolean }> = [
       { type: EVENT.sessionRevoked, subject: (w) => ({ ...user(w), session: { format: 'opaque', id: `IDP-${w}-1` } }), ends: (w) => [`L-${w}-1`] },
       { type: EVENT.sessionRevoked, subject: (w) => user(w), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
-      { type: EVENT.credentialChange, subject: (w) => user(w), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
-      { type: EVENT.tokenClaimsChange, subject: (w) => user(w), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
+      { type: EVENT.credentialChange, subject: (w) => user(w), ends: () => [] },
+      { type: EVENT.tokenClaimsChange, subject: (w) => user(w), ends: () => [] },
+      { type: EVENT.identifierChanged, subject: (w) => ({ format: 'email', email: `${w}@example.com` }), ends: () => [] },
+      { type: EVENT.credentialChange, subject: (w) => user(w), ends: (w) => [`L-${w}-1`, `L-${w}-2`], more: true },
+      { type: EVENT.tokenClaimsChange, subject: (w) => user(w), ends: (w) => [`L-${w}-1`, `L-${w}-2`], more: true },
+      { type: EVENT.identifierChanged, subject: (w) => ({ format: 'email', email: `${w}@example.com` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`], more: true },
       { type: EVENT.sessionsRevoked, subject: (w) => ({ format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${w}` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
       { type: EVENT.accountDisabled, subject: (w) => ({ format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${w}` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
       { type: EVENT.accountPurged, subject: (w) => ({ format: 'iss_sub', iss: stub.url, sub: `urn:uuid:${w}` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
       { type: EVENT.credentialCompromise, subject: (w) => ({ format: 'email', email: `${w.toUpperCase()}@example.com` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
-      { type: EVENT.identifierChanged, subject: (w) => ({ format: 'email', email: `${w}@example.com` }), ends: (w) => [`L-${w}-1`, `L-${w}-2`] },
       { type: EVENT.assuranceLevelChange, subject: (w) => user(w), ends: () => [] },
     ];
-    for (const c of cases) assert.equal(DEFAULT_ENDING_EVENTS.includes(c.type), c.ends('x').length > 0, c.type);
-    assert.ok(DEFAULT_EVENTS_REQUESTED.includes(EVENT.identifierChanged));
+    for (const c of cases) if (!c.more) assert.equal(DEFAULT_ENDING_EVENTS.includes(c.type), c.ends('x').length > 0, c.type);
     let n = 0;
     for (const c of cases) {
       n += 1;
@@ -188,7 +200,10 @@ describe('the Shared Signals receiver', () => {
       const here = new MemorySessionIndex({ store });
       const there = new MemorySessionIndex({ store });
       const ended: string[] = [];
-      const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: here, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+      const r = new SignalsReceiver({
+        transmitter: stub.url, sessionIndex: here, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet,
+        ...(c.more ? { endOn: [...DEFAULT_ENDING_EVENTS, ...MORE_ENDING_EVENTS] } : {}),
+      });
       await r.start();
       r.stop();
       const who = `p${n}`;
@@ -209,7 +224,7 @@ describe('the Shared Signals receiver', () => {
     }
   });
 
-  it('a revocation still reaches a session past its idle and absolute lifetimes, exactly once; isTracked says no session', async () => {
+  it('an entry past its lifetime is deleted at the read, by an event lookup as by isTracked; idle timeout is off by default', async () => {
     const quiet = { info() {}, warn() {}, error() {} };
     let now = Date.now();
     const store = new MemorySessionStore();
@@ -218,31 +233,18 @@ describe('the Shared Signals receiver', () => {
     const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
     await r.start();
     r.stop();
-    await r.track('L-idle-1', login('idle', 'IDP-idle-1'));
-    await r.track('L-idle-2', login('idle', 'IDP-idle-2'));
-    await r.track('L-old-1', login('old', 'IDP-old-1'));
-    now += 25 * 3600_000;
-    const other = new MemorySessionIndex({ store, now: () => now });
-    // Revocation lookups find them although they are idle-expired.
-    for (let i = 0; i < 2; i++) set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:idle' });
+    await r.track('L-idle', login('idle', 'IDP-idle'));
+    await r.track('L-old', login('old', 'IDP-old'));
+    now += 29 * 24 * 3600_000;
+    assert.equal(await r.isTracked('L-idle'), true, 'no idle timeout by default');
+    now += 2 * 24 * 3600_000;
+    set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:old' });
     await r.pollOnce();
     await r.pollOnce();
-    assert.deepEqual(ended.sort(), ['L-idle-1', 'L-idle-2'], 'reached once each, though two events named them');
-    assert.deepEqual(other.byPerson('urn:uuid:idle'), [], 'deleted after onEndSessions');
-    // The same for one past its absolute lifetime, by session id.
-    now += 31 * 24 * 3600_000;
-    set(stub, EVENT.sessionRevoked, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:old' }, session: { format: 'opaque', id: 'IDP-old-1' } });
-    await r.pollOnce();
-    await r.pollOnce();
-    assert.deepEqual(ended.filter((id) => id === 'L-old-1'), ['L-old-1']);
-    // isTracked treats an expired entry as no session, and deletes it.
-    await r.track('L-late', login('late', 'IDP-late'));
-    now += 25 * 3600_000;
-    assert.equal(await r.isTracked('L-late'), false);
-    set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:late' });
-    await r.pollOnce();
-    await r.pollOnce();
-    assert.ok(!ended.includes('L-late'), 'isTracked already ended it');
+    assert.deepEqual(ended, [], 'past the 30-day lifetime: not found');
+    assert.equal(store.size, 1, 'and deleted by that lookup');
+    assert.equal(await r.isTracked('L-idle'), false);
+    assert.equal(store.size, 0);
   });
 
   it('a sign-out racing a revoking event for the same sessions: each session is ended once, and none is left', async () => {
