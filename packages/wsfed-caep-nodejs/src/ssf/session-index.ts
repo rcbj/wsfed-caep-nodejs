@@ -51,7 +51,10 @@ export interface SessionIndex {
 
 /** What `SessionIndex.lookup` is asked. */
 export interface LookupOptions {
-  /** Only sessions created at or before this time (milliseconds): an old event never ends a later sign-in. */
+  /**
+   * Only sessions created at or before this time (milliseconds; a session's creation time is taken in
+   * whole seconds, as a SET's `iat` is): an old event never ends a later sign-in.
+   */
   createdBy?: number | undefined;
 }
 
@@ -527,7 +530,9 @@ class IndexCore {
           continue;
         }
         if (e[field] !== value) continue;
-        if (options.createdBy !== undefined && e.createdAt > options.createdBy) continue;
+        // createdAt in whole seconds, as an `iat` is: a session made later within the iat's own second
+        // is not spared by the fraction.
+        if (options.createdBy !== undefined && Math.floor(e.createdAt / 1000) * 1000 > options.createdBy) continue;
         ids.push(e.localId);
       }
       return { ids, missed };

@@ -417,8 +417,8 @@ describe('the Shared Signals receiver', () => {
   });
 
   for (const c of [
-    { skew: undefined, ended: ['L-iat-0', 'L-iat-30'], survives: ['L-iat-90'] },
-    { skew: 0, ended: ['L-iat-0'], survives: ['L-iat-30', 'L-iat-90'] },
+    { skew: undefined, ended: ['L-iat-0', 'L-iat-30000', 'L-iat-500'], survives: ['L-iat-90000'] },
+    { skew: 0, ended: ['L-iat-0', 'L-iat-500'], survives: ['L-iat-30000', 'L-iat-90000'] },
   ]) {
     it(`a retry-listed event ends only the sessions created by its iat plus retryClockSkewMs (${c.skew ?? 'default 60 s'})`, async () => {
       const real = new RandomCacheKeyProvider();
@@ -435,9 +435,9 @@ describe('the Shared Signals receiver', () => {
       });
       await r.start();
       r.stop();
-      // At the iat, 30 s after it and 90 s after it.
-      for (const after of [0, 30, 90]) {
-        t = iat * 1000 + after * 1000;
+      // At the iat, half a second into its second (still the iat's own second), 30 s and 90 s after it.
+      for (const after of [0, 500, 30_000, 90_000]) {
+        t = iat * 1000 + after;
         await r.track(`L-iat-${after}`, login(person, `IDP-iat-${after}`));
       }
       down = true;
