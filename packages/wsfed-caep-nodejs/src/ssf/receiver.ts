@@ -466,11 +466,11 @@ export class SignalsReceiver {
   async #handle(jti: string, token: string): Promise<void> {
     let verified;
     try {
-      verified = verifyCompactJws(token, await this.#jwks());
+      verified = await verifyCompactJws(token, await this.#jwks());
     } catch (err) {
       // A key the receiver has not seen yet: read the JWKS again, once, and retry.
       if (!(err instanceof WsFedError) || !/publishes no|does not verify/.test(err.message)) throw err;
-      verified = verifyCompactJws(token, await this.#jwks(true));
+      verified = await verifyCompactJws(token, await this.#jwks(true));
     }
     const { header, payload } = verified;
     if (header.typ !== undefined && String(header.typ).toLowerCase() !== 'secevent+jwt') throw new WsFedError('validation', `the SET's typ is ${String(header.typ)}`);

@@ -37,6 +37,11 @@ export interface EncryptOptions {
   keyLength?: number;
   /** CBC: fill the pad with random octets (XML Encryption allows it) instead of PKCS#7's. */
   randomPad?: boolean;
+  /**
+   * RSA: a look-alike test. The content key is wrapped with RSA PKCS#1 v1.5, and the EncryptedKey carries an
+   * EncryptionMethod naming rsa-1_5 in another namespace before the xenc one naming rsa-oaep-mgf1p.
+   */
+  pkcs1LookalikeMethod?: boolean;
   /** The wrapper element; null for a bare EncryptedData. */
   wrapper?: string | null;
 }
@@ -75,8 +80,12 @@ export function encryptXml(plain: string, recipient: KeyObject, options: Encrypt
   let keyXml: string;
   if (type === 'rsa') {
     const oaep = options.oaep ?? { digest: 'sha256', mgf: 'sha256' };
-    const wrapped = oaep === 'mgf1p' ? oaepEncrypt(recipient, cek, 'sha1', 'sha1') : oaepEncrypt(recipient, cek, oaep.digest, oaep.mgf);
-    const method = oaep === 'mgf1p'
+    const wrapped = options.pkcs1LookalikeMethod
+      ? publicEncrypt({ key: recipient, padding: constants.RSA_PKCS1_PADDING }, cek)
+      : oaep === 'mgf1p' ? oaepEncrypt(recipient, cek, 'sha1', 'sha1') : oaepEncrypt(recipient, cek, oaep.digest, oaep.mgf);
+    const method = options.pkcs1LookalikeMethod
+      ? '<f:EncryptionMethod xmlns:f="urn:x" Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-1_5"/><xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/>'
+      : oaep === 'mgf1p'
       ? '<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"/>'
       : `<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#rsa-oaep"><ds:DigestMethod Algorithm="${DIGEST_URI[oaep.digest]}"/><xenc11:MGF Algorithm="http://www.w3.org/2009/xmlenc11#mgf1${oaep.mgf}"/></xenc:EncryptionMethod>`;
     keyXml = `<xenc:EncryptedKey>${method}<xenc:CipherData><xenc:CipherValue>${wrapped.toString('base64')}</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey>`;
