@@ -30,6 +30,7 @@
 //     have a session here;
 //   - a session tracked while the receiver is not running is remembered, and start() adds its subject.
 
+import { slotKey } from '../cache-crypto.ts';
 import { WsFedError } from '../errors.ts';
 import { send, type BackChannelOptions } from '../http.ts';
 import { pemThumbprint, POLICIES_CHANGED_EVENT, wantsEvents, type EventStreamState, type PolicyPep } from '../pep.ts';
@@ -155,7 +156,10 @@ export class SignalsReceiver {
   #generation = 0;
   /** The tail of each subject's Add/Remove calls, so the calls for one subject run one at a time. */
   readonly #subjectTails = new Map<string, Promise<void>>();
-  /** Sessions tracked while the receiver was not running: their subjects are added at start(). */
+  /**
+   * Sessions tracked while the receiver was not running: their subjects are added at start(). Keyed,
+   * and their localId replaced, by the SHA-256 slot hash: only the person and email are needed.
+   */
   readonly #beforeStart = new Map<string, TrackedSession>();
   #ack: string[] = [];
   #errs: Record<string, { err: string; description: string }> = {};
@@ -536,7 +540,7 @@ export class SignalsReceiver {
   }
 
   async #forget(localId: string): Promise<void> {
-    this.#beforeStart.delete(localId);
+    this.#beforeStart.delete(slotKey(undefined, localId));
     const session = await this.#index.take(localId);
     if (!session) return;
     await this.#subjectCall(false, session);
@@ -561,10 +565,11 @@ export class SignalsReceiver {
     if (!this.#running) {
       // Held for start(), which adds it. A Remove needs nothing: the subject was never added.
       if (add) {
-        if (this.#beforeStart.size >= MAX_HELD && !this.#beforeStart.has(session.localId)) {
+        const held = slotKey(undefined, session.localId);
+        if (this.#beforeStart.size >= MAX_HELD && !this.#beforeStart.has(held)) {
           this.#beforeStart.delete(this.#beforeStart.keys().next().value!);
         }
-        this.#beforeStart.set(session.localId, session);
+        this.#beforeStart.set(held, { ...session, localId: held });
       }
       return;
     }

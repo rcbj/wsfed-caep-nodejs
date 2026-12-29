@@ -252,12 +252,15 @@ class IndexCore {
     };
   }
 
-  /** The live entry in a row, or undefined (and the row deleted) when it does not open or has ended. */
-  #read(row: SessionRow, now: number, drop = true): Entry | undefined {
+  /**
+   * The live entry in a row, or undefined (and the row deleted) when it does not open or has ended.
+   * `anyAge` keeps an entry past its lifetimes: a lookup made for a revocation must still find it.
+   */
+  #read(row: SessionRow, now: number, drop = true, anyAge = false): Entry | undefined {
     const e = this.#decode(row);
-    const live = e && !(e.expiresAt !== undefined && e.expiresAt <= now)
+    const live = e && (anyAge || (!(e.expiresAt !== undefined && e.expiresAt <= now)
       && !(this.#absolute && e.createdAt + this.#absolute <= now)
-      && !(this.#idle && e.lastUsedAt + this.#idle <= now);
+      && !(this.#idle && e.lastUsedAt + this.#idle <= now)));
     if (live) return e;
     if (drop) quietly(this.#store.delete(row.slot, row.version));
     return undefined;
@@ -335,13 +338,19 @@ class IndexCore {
     });
   }
 
+  /**
+   * The sessions a revocation names. An entry past its lifetimes is STILL returned: it is no session
+   * to `has()`, but the application's own session may outlive it (an application that never calls
+   * `isTracked()`), and a revocation must reach that session. It is deleted when the receiver
+   * forgets it after `onEndSessions`, so it is reached once. An entry that does not open is deleted.
+   */
   find(field: SessionField, value: string): Maybe<string[]> {
     const hash = this.#hash(field, value)!;
     return then(this.#store.find(field, hash), (rows) => {
       const now = this.#now();
       const out: string[] = [];
       for (const row of rows) {
-        const e = this.#read(row, now);
+        const e = this.#read(row, now, true, true);
         if (e && e[field] === value) out.push(e.localId);
       }
       return out;

@@ -20,7 +20,7 @@ Everything on this page is on by default and needs nothing outside the process: 
 | `absoluteLifetime` | 30 days (`DEFAULT_ABSOLUTE_LIFETIME`) | milliseconds; `0` is off |
 | `lastUsedAt` write-back | at most once a minute, by compare-and-set | none |
 | Size bound | `MemorySessionStore` 100,000 rows, `MemoryReplayCache` 10,000 ids, checked at the insert | the constructor's `max` |
-| Ending sessions on Shared Signals | only when the application runs a `SignalsReceiver`; with none, nothing changes | `endOn` |
+| Ending sessions on Shared Signals | only when the application runs a `SignalsReceiver`; with none, nothing changes. An event reaches an entry past its lifetimes too, once | `endOn` |
 | Redaction of keys, entries and `ssfClientKey` | on | none |
 | Process hardening (core dumps, locked memory) | not done | none: see *Wiping and dumps* |
 
@@ -78,12 +78,12 @@ No store is keyed by the application's session id, the person's subject, their e
 
 ## Lifetimes, checked at the read
 
-Each entry carries `createdAt` and `lastUsedAt`, and the assertion's `expiresAt` when it had one. An entry past any of them is deleted and reported as no session, by `has()` (`receiver.isTracked()`), `take()` and every lookup an event makes. Nothing runs on a timer; the size bound stays at the insert.
+Each entry carries `createdAt` and `lastUsedAt`, and the assertion's `expiresAt` when it had one. An entry past any of them is deleted and reported as no session by `has()` (`receiver.isTracked()`, and so `decideSession()`) and by `take()`. Nothing runs on a timer; the size bound stays at the insert.
 
 - **`idleTimeout`** (default 24 hours): the time since `has()` last found the entry. `has()` writes `lastUsedAt` back at most once a minute, by compare-and-set against the version it read, so reads stay cheap and a lost race changes nothing.
 - **`absoluteLifetime`** (default 30 days): the time since the entry was written.
 
-**A session that has expired from the index is no longer found by an event.** Call `receiver.isTracked(sessionId)` on each request and treat false as signed out, or set `idleTimeout` and `absoluteLifetime` to at least your own session's lifetime (or `0`).
+**A lifetime never weakens revocation.** A lookup made for a Shared Signals event (by subject, IdP session or email) still returns an entry past its lifetimes, so `onEndSessions` is called for it, and the receiver then deletes it: an application whose own session outlives the index entry, or that never calls `isTracked()`, still has that session ended, exactly once. Only `isTracked()` treats an expired entry as no session (and deletes it then); call it on each request and treat false as signed out.
 
 ## Revocation on Shared Signals
 

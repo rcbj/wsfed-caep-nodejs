@@ -209,6 +209,42 @@ describe('the Shared Signals receiver', () => {
     }
   });
 
+  it('a revocation still reaches a session past its idle and absolute lifetimes, exactly once; isTracked says no session', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    let now = Date.now();
+    const store = new MemorySessionStore();
+    const index = new MemorySessionIndex({ store, now: () => now });
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-idle-1', login('idle', 'IDP-idle-1'));
+    await r.track('L-idle-2', login('idle', 'IDP-idle-2'));
+    await r.track('L-old-1', login('old', 'IDP-old-1'));
+    now += 25 * 3600_000;
+    const other = new MemorySessionIndex({ store, now: () => now });
+    // Revocation lookups find them although they are idle-expired.
+    for (let i = 0; i < 2; i++) set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:idle' });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended.sort(), ['L-idle-1', 'L-idle-2'], 'reached once each, though two events named them');
+    assert.deepEqual(other.byPerson('urn:uuid:idle'), [], 'deleted after onEndSessions');
+    // The same for one past its absolute lifetime, by session id.
+    now += 31 * 24 * 3600_000;
+    set(stub, EVENT.sessionRevoked, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:old' }, session: { format: 'opaque', id: 'IDP-old-1' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended.filter((id) => id === 'L-old-1'), ['L-old-1']);
+    // isTracked treats an expired entry as no session, and deletes it.
+    await r.track('L-late', login('late', 'IDP-late'));
+    now += 25 * 3600_000;
+    assert.equal(await r.isTracked('L-late'), false);
+    set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:late' });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(!ended.includes('L-late'), 'isTracked already ended it');
+  });
+
   it('a sign-out racing a revoking event for the same sessions: each session is ended once, and none is left', async () => {
     const quiet = { info() {}, warn() {}, error() {} };
     for (let round = 0; round < 20; round++) {
