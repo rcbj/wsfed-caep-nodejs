@@ -19,7 +19,7 @@ Everything on this page is on by default and needs nothing outside the process: 
 | `idleTimeout` | off (`DEFAULT_IDLE_TIMEOUT` is `0`) | opt-in: milliseconds |
 | `absoluteLifetime` | 30 days (`DEFAULT_ABSOLUTE_LIFETIME`) | milliseconds; `0` is off |
 | `lastUsedAt` write-back | at most once a minute, by compare-and-set | none |
-| Size bound | `MemorySessionStore` 100,000 rows: ended rows are evicted first, earliest end first, without opening any entry, and an insert is refused when every row is live; `MemoryReplayCache` 10,000 live ids, then refused; both checked at the insert | the constructor's `max` |
+| Size bound | `MemorySessionStore` 100,000 rows: ended rows are evicted first, earliest end first, without opening any entry; when every row is live the oldest is dropped, as before, with one warning per run of drops (a revocation no longer reaches a dropped session); `MemoryReplayCache` 10,000 live ids, then refused; both checked at the insert | `max`; `whenFull: 'refuse'` (opt-in) throws instead and keeps every row |
 | Ending sessions on Shared Signals | only when the application runs a `SignalsReceiver`; with none, nothing changes. The five `DEFAULT_ENDING_EVENTS`, as before | `endOn`; `MORE_ENDING_EVENTS` is opt-in |
 | Redaction of keys, entries and `ssfClientKey` | on | none |
 | Process hardening (core dumps, locked memory) | not done | none: see *Wiping and dumps* |

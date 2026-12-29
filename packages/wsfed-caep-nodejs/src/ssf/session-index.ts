@@ -88,12 +88,30 @@ export interface SessionStore {
   compareAndSet?(slot: string, expectedVersion: number, next: SessionRowInput): boolean | Promise<boolean>;
 }
 
+/** What `MemorySessionStore` does at its bound when every row is live. */
+export type WhenFull = 'drop-oldest' | 'refuse';
+
+/** Options of `MemorySessionStore`. */
+export interface MemorySessionStoreOptions {
+  /** At most this many rows. Default 100,000. */
+  max?: number | undefined;
+  /**
+   * At the bound with every row live: `drop-oldest` (the default, as before) drops the oldest row, and
+   * a revocation then misses that session; `refuse` (opt-in) throws and keeps every row.
+   */
+  whenFull?: WhenFull | undefined;
+  /** Where the one warning per run of drops goes. Default console. */
+  log?: Pick<Console, 'warn'> | undefined;
+}
+
+const DROP_WARNING = 'wsfed-caep-nodejs: the session index is full of live sessions; the oldest are dropped, and a revocation will not reach them. Raise max, or set whenFull: \'refuse\'';
+
 /**
  * The built-in store: one process's memory, at most `max` rows. An insert that would pass the bound
- * evicts rows past their `notAfter`, earliest first (a heap, O(log n) each, opening no entry), and
- * REFUSES the insert when every row is live: a live row names a live session, and dropping it would let
- * a revocation miss that session. It makes its own random cache key when it is built, so several
- * `MemorySessionIndex` instances over one store share it without configuration.
+ * evicts rows past their `notAfter` first, earliest first (a heap, O(log n) each, opening no entry).
+ * When every row is live, `whenFull` decides: drop the oldest row by insertion order (the default, with
+ * one warning per run of drops), or refuse the insert. It makes its own random cache key when it is
+ * built, so several `MemorySessionIndex` instances over one store share it without configuration.
  */
 export class MemorySessionStore implements SessionStore {
   readonly #rows = new Map<string, SessionRow>();
@@ -108,9 +126,19 @@ export class MemorySessionStore implements SessionStore {
    * another store instance.
    */
   #version = randomBytes(4).readUInt32BE() * 2 ** 20;
+  readonly #whenFull: WhenFull;
+  readonly #log: Pick<Console, 'warn'>;
+  /** A run of drops is under way, and has been warned about; ends at an insert that found room. */
+  #dropping = false;
 
-  constructor(max = 100_000) {
-    this.#max = max;
+  constructor(options: number | MemorySessionStoreOptions = {}) {
+    const o = typeof options === 'number' ? { max: options } : options;
+    this.#max = o.max ?? 100_000;
+    if (o.whenFull !== undefined && o.whenFull !== 'drop-oldest' && o.whenFull !== 'refuse') {
+      throw new TypeError("whenFull must be 'drop-oldest' or 'refuse'");
+    }
+    this.#whenFull = o.whenFull ?? 'drop-oldest';
+    this.#log = o.log ?? console;
     redacted(this, 'MemorySessionStore');
   }
 
@@ -129,10 +157,16 @@ export class MemorySessionStore implements SessionStore {
   }
 
   put(row: SessionRowInput): void {
-    if (!this.#rows.has(row.slot) && this.#rows.size >= this.#max) {
-      this.#evictEnded(Date.now());
-      if (this.#rows.size >= this.#max) {
+    if (!this.#rows.has(row.slot)) {
+      if (this.#rows.size >= this.#max) this.#evictEnded(Date.now());
+      if (this.#rows.size < this.#max) {
+        this.#dropping = false;
+      } else if (this.#whenFull === 'refuse') {
         throw new Error(`the session index holds ${this.#max} live sessions and cannot record another`);
+      } else {
+        if (!this.#dropping) this.#log.warn(DROP_WARNING);
+        this.#dropping = true;
+        while (this.#rows.size >= this.#max) this.#drop(this.#rows.keys().next().value!);
       }
     }
     this.#drop(row.slot);
@@ -512,9 +546,9 @@ export class StoredSessionIndex implements SessionIndex {
 export class MemorySessionIndex implements SessionIndex {
   readonly #core: IndexCore;
 
-  constructor(options: number | (SessionIndexOptions & { max?: number; store?: MemorySessionStore }) = {}) {
+  constructor(options: number | (SessionIndexOptions & { max?: number; whenFull?: WhenFull; store?: MemorySessionStore }) = {}) {
     const o = typeof options === 'number' ? { max: options } : options;
-    this.#core = new IndexCore(o.store ?? new MemorySessionStore(o.max), o);
+    this.#core = new IndexCore(o.store ?? new MemorySessionStore({ max: o.max, whenFull: o.whenFull, log: o.log }), o);
     redacted(this, 'MemorySessionIndex');
   }
 

@@ -35,16 +35,42 @@ describe('review: the size bound', () => {
     for (const id of ['live-1', 'live-3', 'live-4']) assert.equal(index.has(`local-${id}`), true, id);
   });
 
-  it('refuses an insert rather than drop a live row', () => {
-    const store = new MemorySessionStore(2);
+  it('by default a full store of live rows accepts the new session, drops the oldest live one, and warns once per burst', () => {
+    const warnings: string[] = [];
+    const log = { warn: (m: string) => { warnings.push(m); } };
+    const store = new MemorySessionStore({ max: 2, log });
+    const index = new MemorySessionIndex({ store });
+    index.add(session('a'));
+    index.add(session('b'));
+    index.add(session('c'));
+    index.add(session('d'));
+    assert.equal(store.size, 2);
+    assert.equal(index.has('local-a'), false, 'the oldest went');
+    assert.equal(index.has('local-b'), false);
+    assert.equal(index.has('local-c'), true);
+    assert.equal(index.has('local-d'), true);
+    assert.equal(warnings.length, 1, 'one warning for the burst');
+    assert.match(warnings[0]!, /revocation/);
+    assert.ok(!/local-|person-|idp-/.test(warnings[0]!), 'no identifiers');
+    index.remove('local-c');
+    index.add(session('e'));
+    index.add(session('f'));
+    assert.equal(warnings.length, 2, 'a new burst after the store had room');
+    assert.equal(warnings[1], warnings[0], 'a fixed message');
+  });
+
+  it("whenFull: 'refuse' throws and keeps every row", () => {
+    const store = new MemorySessionStore({ max: 2, whenFull: 'refuse' });
     const index = new MemorySessionIndex({ store });
     index.add(session('a'));
     index.add(session('b'));
     assert.throws(() => index.add(session('c')), /cannot record another/);
+    assert.equal(store.size, 2);
     assert.equal(index.has('local-a'), true);
     assert.equal(index.has('local-b'), true);
     index.add(session('a', { person: 'urn:uuid:again' }));
     assert.deepEqual(index.byPerson('urn:uuid:again'), ['local-a'], 'replacing a row needs no room');
+    assert.throws(() => new MemorySessionStore({ whenFull: 'sometimes' as never }), /whenFull/);
   });
 });
 
