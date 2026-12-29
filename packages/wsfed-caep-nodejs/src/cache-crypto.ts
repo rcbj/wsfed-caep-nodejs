@@ -17,6 +17,7 @@
 // module owns are zeroed after use, and destroy() zeroes a provider's keys, as best effort only.
 
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
+import { WsFedError } from './errors.ts';
 
 const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 const LABEL = 'iya-token-cache/v1';
@@ -28,7 +29,26 @@ export interface CacheKey {
 }
 
 /**
- * Where a store's keys come from. Writes use `current()`; a read uses the key its entry names, so
+ * Calls a provider method. A provider that throws, or returns a Promise (the methods are synchronous:
+ * a key service's keys are fetched ahead of use), is unavailable: a `WsFedError` with code
+ * `cache_key_unavailable` and a fixed message, so nothing of the provider's own error reaches a log.
+ */
+function fromProvider<T>(call: () => T): T {
+  let out: T;
+  try {
+    out = call();
+  } catch {
+    throw new WsFedError('cache_key_unavailable', 'the cache key provider is unavailable');
+  }
+  if (out instanceof Promise) {
+    out.catch(() => {});
+    throw new WsFedError('cache_key_unavailable', 'the cache key provider is unavailable');
+  }
+  return out;
+}
+
+/**
+ * Where a store's keys come from. Its methods are synchronous. Writes use `current()`; a read uses the key its entry names, so
  * entries written before a rotation stay readable until they expire. `indexKey()` keys the slot hashes
  * and must not change while entries should stay findable.
  */
@@ -126,7 +146,7 @@ export class StaticCacheKeyProvider implements CacheKeyProvider {
 
 /** The slot a raw id is stored under: HMAC-SHA-256 under the index key, or SHA-256 with no provider. */
 export function slotKey(provider: CacheKeyProvider | undefined, id: string): string {
-  if (provider) return createHmac('sha256', provider.indexKey()).update(id, 'utf8').digest('base64url');
+  if (provider) return createHmac('sha256', fromProvider(() => provider.indexKey())).update(id, 'utf8').digest('base64url');
   return createHash('sha256').update(id, 'utf8').digest('base64url');
 }
 
@@ -144,7 +164,7 @@ function aad(namespace: string, slot: string, kid: string): Buffer {
 
 /** The serialised envelope: JSON of { v: 1, kid, nonce, ct }, base64url members. */
 export function seal(provider: CacheKeyProvider, namespace: string, slot: string, plaintext: string): string {
-  const { kid, key } = provider.current();
+  const { kid, key } = fromProvider(() => provider.current());
   const nonce = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', key, nonce);
   cipher.setAAD(aad(namespace, slot, kid));
@@ -156,9 +176,10 @@ export function seal(provider: CacheKeyProvider, namespace: string, slot: string
 
 /**
  * What opening an envelope gave: the plaintext; `bad` (a malformed envelope, or one that does not
- * authenticate: the entry is worthless and may be deleted); or `miss` (the key is not to hand: an id
- * this provider does not know yet, during a rolling rotation another process may already hold it, or a
- * provider that failed, a key service outage). A miss is no session for this read and keeps the entry.
+ * authenticate: the entry is worthless and may be deleted); or `miss` (an id this provider does not
+ * know yet: during a rolling rotation another process may already hold it). A miss is no session for
+ * this read and keeps the entry. A provider that FAILS throws `cache_key_unavailable` instead, and the
+ * caller deletes nothing.
  */
 export type Opened = { text: string } | 'bad' | 'miss';
 
@@ -173,12 +194,8 @@ export function open(provider: CacheKeyProvider, namespace: string, slot: string
   const nonce = Buffer.from(env.nonce, 'base64url');
   const ct = Buffer.from(env.ct, 'base64url');
   if (nonce.length !== 12 || ct.length < 16) return 'bad';
-  let key: Buffer | undefined;
-  try {
-    key = provider.byId(env.kid);
-  } catch {
-    return 'miss';
-  }
+  const kid = env.kid;
+  const key = fromProvider(() => provider.byId(kid));
   if (!key) return 'miss';
   try {
     const decipher = createDecipheriv('aes-256-gcm', key, nonce);

@@ -462,6 +462,12 @@ export class SignalsReceiver {
         await this.#handle(jti, token);
         this.#ack.push(jti);
       } catch (err) {
+        // The session index's key provider is down: the SET is valid and could not be acted on yet.
+        // Neither acknowledged nor reported, so the transmitter delivers it again.
+        if (err instanceof WsFedError && err.code === 'cache_key_unavailable') {
+          this.#o.log.warn(`ssf: SET ${jti} left for redelivery: ${err.message}`);
+          continue;
+        }
         // RFC 8936 section 2.4: a SET the receiver could not accept is reported, not acknowledged.
         const description = (err as Error).message;
         this.#o.log.warn(`ssf: SET ${jti} refused: ${description}`);

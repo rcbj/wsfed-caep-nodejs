@@ -12,7 +12,7 @@ import { inspect } from 'node:util';
 import { describe, it } from 'node:test';
 import {
   MemoryReplayCache, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RelyingParty, StaticCacheKeyProvider,
-  StoredSessionIndex, resolveConfig, type ReplayCache, type SessionField, type SessionRow, type SessionRowInput,
+  StoredSessionIndex, WsFedError, resolveConfig, type ReplayCache, type SessionField, type SessionRow, type SessionRowInput,
   type SessionStore, type TrackedSession,
 } from '../src/index.ts';
 import { slotKey } from '../src/cache-crypto.ts';
@@ -199,22 +199,63 @@ describe('token cache: sealed entries and hashed slots', () => {
     assert.equal(index.has('local-500'), true);
   });
 
-  it('a key provider that fails keeps the entry: that read is a miss, the next one finds it (C1)', async () => {
+  it('a key provider that fails throws cache_key_unavailable, deletes nothing, and the entry is found once it recovers (C1)', async () => {
     const store = new TableStore();
     const real = new StaticCacheKeyProvider({ k1: key() }, 'k1', key());
-    let fail = 1;
+    const down = { byId: false, indexKey: false, current: false };
     const flaky = {
-      current: () => real.current(), indexKey: () => real.indexKey(),
-      byId: (kid: string) => { if (fail-- > 0) throw new Error('key service unavailable'); return real.byId(kid); },
+      current: () => { if (down.current) throw new Error('kms: secret-detail'); return real.current(); },
+      indexKey: () => { if (down.indexKey) throw new Error('kms: secret-detail'); return real.indexKey(); },
+      byId: (kid: string) => { if (down.byId) throw new Error('kms: secret-detail'); return real.byId(kid); },
     };
     const index = new StoredSessionIndex({ store, cacheKeyProvider: flaky });
     await index.add(session('k'));
-    assert.equal(await index.has('local-k'), false, 'a miss while the key service is down');
-    assert.equal(store.rows.size, 1, 'kept');
-    assert.equal(await index.has('local-k'), true);
-    fail = 1;
-    assert.deepEqual(await index.byPerson('urn:uuid:person-k'), []);
-    assert.deepEqual(await index.byPerson('urn:uuid:person-k'), ['local-k']);
+    const unavailable = (err: unknown) => {
+      assert.ok(err instanceof WsFedError && err.code === 'cache_key_unavailable', String(err));
+      assert.ok(!(err as Error).message.includes('secret-detail') && !inspect(err).includes('secret-detail'));
+      return true;
+    };
+    for (const which of ['byId', 'indexKey'] as const) {
+      down[which] = true;
+      await assert.rejects(index.has('local-k'), unavailable);
+      await assert.rejects(index.byPerson('urn:uuid:person-k'), unavailable);
+      await assert.rejects(index.take('local-k'), unavailable);
+      down[which] = false;
+      assert.equal(store.rows.size, 1, `${which}: nothing deleted`);
+      assert.equal(await index.has('local-k'), true, `${which}: found once the provider recovers`);
+    }
+    down.current = true;
+    await assert.rejects(index.add(session('w')), unavailable);
+    down.current = false;
+    // A Promise from a provider (a synchronous interface) is unavailable too.
+    const promising = { ...flaky, byId: () => Promise.reject(new Error('late')) as unknown as Buffer };
+    await assert.rejects(new StoredSessionIndex({ store, cacheKeyProvider: promising }).has('local-k'), unavailable);
+    assert.equal(store.rows.size, 1);
+    // The synchronous memory index throws the same way.
+    const mstore = new MemorySessionStore();
+    const mindex = new MemorySessionIndex({ store: mstore, cacheKeyProvider: flaky });
+    mindex.add(session('m'));
+    down.byId = true;
+    assert.throws(() => mindex.has('local-m'), unavailable);
+    down.byId = false;
+    assert.equal(mindex.has('local-m'), true);
+  });
+
+  it('a tag failure or a malformed envelope still deletes the entry', async () => {
+    const store = new TableStore();
+    const provider = new StaticCacheKeyProvider({ k1: key() }, 'k1', key());
+    const index = new StoredSessionIndex({ store, cacheKeyProvider: provider });
+    await index.add(session('tag'));
+    await index.add(session('junk'));
+    const [tag, junk] = [...store.rows.values()];
+    const env = JSON.parse(tag!.data);
+    const ct = Buffer.from(env.ct, 'base64url');
+    ct[ct.length - 1] = ct[ct.length - 1]! ^ 1;
+    store.rows.set(tag!.slot, { ...tag!, data: JSON.stringify({ ...env, ct: ct.toString('base64url') }) });
+    store.rows.set(junk!.slot, { ...junk!, data: '{"v":1,"kid":"k1"' });
+    assert.equal(await index.has('local-tag'), false);
+    assert.deepEqual(await index.byPerson('urn:uuid:person-junk'), []);
+    assert.equal(store.rows.size, 0);
   });
 
   it('an unknown kid keeps the entry, during a rolling rotation (C2)', async () => {
@@ -411,6 +452,49 @@ describe('token cache: the replay cache', () => {
     const keyed = await RelyingParty.create(config, { replayCache: cache, cacheKeyProvider: new RandomCacheKeyProvider() });
     const again = await keyed.handleReply({ method: 'POST', url: '/wsfed', body: { wa: 'wsignin1.0', wresult: wresult() } }, {});
     assert.notEqual(seen[1], createHash('sha256').update(`${again.issuer} ${again.assertionId}`).digest('base64url'));
+  });
+});
+
+describe('token cache: the replay cache fails closed', () => {
+  const config = { realm: REALM, replyUrl: REPLY, privateKey: RP_KEY, certificate: RP_CERT, idpMetadata: idpMetadata(), allowUnsolicited: true };
+  const reply = (rp: RelyingParty, result: string) => rp.handleReply({ method: 'POST', url: '/wsfed', body: { wa: 'wsignin1.0', wresult: result } }, {});
+  const flaky = () => {
+    const real = new RandomCacheKeyProvider();
+    const state = { down: false };
+    const provider = {
+      current: () => real.current(), byId: (k: string) => real.byId(k),
+      indexKey: () => { if (state.down) throw new Error('kms down'); return real.indexKey(); },
+    };
+    return { provider, state };
+  };
+  const unavailable = (err: unknown) => err instanceof WsFedError && err.code === 'cache_key_unavailable';
+
+  it('MemoryReplayCache: a provider error refuses a new and a seen assertion; once it recovers the seen one is a replay', async () => {
+    const { provider, state } = flaky();
+    const rp = await RelyingParty.create(config, { replayCache: new MemoryReplayCache({ cacheKeyProvider: provider }) });
+    const seen = wresult();
+    await reply(rp, seen);
+    state.down = true;
+    await assert.rejects(reply(rp, seen), unavailable);
+    await assert.rejects(reply(rp, wresult()), unavailable, 'a new assertion is refused, not accepted');
+    state.down = false;
+    await assert.rejects(reply(rp, seen), (e: unknown) => e instanceof WsFedError && e.code === 'replay');
+  });
+
+  it('the HMAC id given to an application replayCache: a provider error refuses, and the cache is never asked', async () => {
+    const { provider, state } = flaky();
+    const ids = new Set<string>();
+    let asked = 0;
+    const cache: ReplayCache = { checkAndRecord: (id) => { asked += 1; const had = ids.has(id); ids.add(id); return had; } };
+    const rp = await RelyingParty.create(config, { replayCache: cache, cacheKeyProvider: provider });
+    const seen = wresult();
+    await reply(rp, seen);
+    state.down = true;
+    await assert.rejects(reply(rp, seen), unavailable);
+    await assert.rejects(reply(rp, wresult()), unavailable);
+    assert.equal(asked, 1);
+    state.down = false;
+    await assert.rejects(reply(rp, seen), (e: unknown) => e instanceof WsFedError && e.code === 'replay');
   });
 });
 

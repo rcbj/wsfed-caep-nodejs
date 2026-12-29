@@ -10,7 +10,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RISC_EVENTS, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
+import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RISC_EVENTS, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -245,6 +245,29 @@ describe('the Shared Signals receiver', () => {
     assert.equal(store.size, 1, 'and deleted by that lookup');
     assert.equal(await r.isTracked('L-idle'), false);
     assert.equal(store.size, 0);
+  });
+
+  it('a SET met with a failing key provider is neither acknowledged nor reported, and ends the session once the provider is back', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const real = new RandomCacheKeyProvider();
+    let down = false;
+    const provider = { current: () => real.current(), byId: (k: string) => real.byId(k), indexKey: () => { if (down) throw new Error('kms'); return real.indexKey(); } };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ cacheKeyProvider: provider }), onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-kms', login('kms', 'IDP-kms'));
+    down = true;
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:kms' });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'left for redelivery');
+    assert.deepEqual(ended, []);
+    down = false;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-kms']);
+    assert.ok(stub.acked.includes(jti));
   });
 
   it('a sign-out racing a revoking event for the same sessions: each session is ended once, and none is left', async () => {

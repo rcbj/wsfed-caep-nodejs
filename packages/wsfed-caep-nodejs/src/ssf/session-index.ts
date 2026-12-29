@@ -339,11 +339,12 @@ class IndexCore {
     const slot = this.#slot(localId);
     return then(this.#store.get(slot), (row) => {
       if (!row) return undefined;
+      // Opened before the delete: a key provider that fails throws here and the row stays.
+      const e = this.#read(row, this.#now(), false);
       return then(this.#store.delete(slot, row.version), (removed): Maybe<TrackedSession | undefined> => {
         // Another writer changed the row between the read and the delete (a lastUsedAt write-back):
         // read it again. Gone altogether means someone else took it, and only one taker gets it.
         if (!removed) return attempt < 3 ? this.take(localId, attempt + 1) : undefined;
-        const e = this.#read(row, this.#now(), false);
         if (!e) return undefined;
         return {
           localId: e.localId, person: e.person, email: e.email, idpSession: e.idpSession,

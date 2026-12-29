@@ -28,7 +28,9 @@ Everything on this page is on by default and needs nothing outside the process: 
 
 An entry is the envelope `{ "v": 1, "kid", "nonce", "ct" }`, serialised as JSON with base64url members. `ct` is the AES-256-GCM ciphertext of the entry with its 16-byte tag appended, from `node:crypto`, under a fresh 12-byte random nonce for every write. The additional authenticated data is the 4-byte big-endian length and the UTF-8 bytes of each of `iya-token-cache/v1`, the index's `namespace` (default `wsfed-caep-nodejs/sessions`), the hashed slot and the `kid`. An entry copied to another slot, another store or another key id does not open.
 
-An entry that is malformed or does not authenticate (tampered, moved to another slot, or a plain entry written before a key was configured) is treated as no session and deleted. An entry whose key is not to hand is a miss for that read and is KEPT: an unknown `kid` (during a rolling rotation another process may already hold the new key) or a provider that throws (a key service outage). Neither is ever an error the application has to handle.
+An entry that is malformed or does not authenticate (tampered, moved to another slot, or a plain entry written before a key was configured) is treated as no session and deleted. An entry with an unknown `kid` is a miss for that read (no session) and is KEPT: during a rolling rotation another process may already hold the new key. Neither of those is an error the application has to handle.
+
+**A key provider that fails is an error, and deletes nothing.** When `current()`, `byId()` or `indexKey()` throws, or returns a Promise (the methods are synchronous; fetch a key service's keys ahead of use), every session-index read and write (`has`, `isTracked`, `take`, the lookups an event makes, `add`) throws a `WsFedError` with code `cache_key_unavailable` and a fixed message that carries nothing of the provider's own error. The entry stays, and is found again once the provider recovers. The replay cache fails closed: a provider error while checking an assertion, in `MemoryReplayCache` or in the HMAC id the relying party gives your `replayCache`, refuses that sign-in with `cache_key_unavailable`. It never accepts it, and an assertion already recorded is still refused as a replay once the provider is back. A Shared Signals event that meets a failing provider is neither acknowledged nor reported as invalid, so the transmitter delivers it again.
 
 ## Key providers
 
@@ -39,6 +41,8 @@ interface CacheKeyProvider {
   indexKey(): Buffer;                        // keys the slot hashes; keep it stable
 }
 ```
+
+The three methods are synchronous. A provider that throws makes the read or write fail with `cache_key_unavailable` (below).
 
 - **`RandomCacheKeyProvider`**, the default: a random key and a random index key, made when it is built, never exported or logged. Each `MemorySessionStore` makes one, so several `MemorySessionIndex` instances over one store share it. Nothing sealed with it survives the process, which is right for memory.
 - **`StaticCacheKeyProvider(keys, currentKid, indexKey)`**, opt-in: keys the application holds (32 bytes each, as `Buffer` or base64url), for a store several processes share. Every process gets the same keys. To rotate, add the new key, make it current, and keep the old one until its entries have expired: writes use `current()` and reads the entry's `kid`.

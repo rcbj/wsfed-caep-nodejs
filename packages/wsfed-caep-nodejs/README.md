@@ -177,7 +177,7 @@ The tests named `concurrency:` hold these, and the demo's: many people signing i
 
 ## Errors
 
-Every failure is a `WsFedError` with a `code`: `config`, `metadata`, `message` (not a sign-in response this relying party reads), `xml`, `signature`, `validation`, `replay`, `decryption` or `ssf` (the Shared Signals transmitter or stream). Log the message; tell the person only that sign-in failed.
+Every failure is a `WsFedError` with a `code`: `config`, `metadata`, `message` (not a sign-in response this relying party reads), `xml`, `signature`, `validation`, `replay`, `decryption`, `ssf` (the Shared Signals transmitter or stream) or `cache_key_unavailable` (a session-index or replay-cache key provider failed; nothing was deleted and the sign-in is refused). Log the message; tell the person only that sign-in failed.
 
 ## The command line
 
