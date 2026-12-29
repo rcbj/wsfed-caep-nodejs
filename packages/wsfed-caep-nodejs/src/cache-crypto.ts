@@ -191,9 +191,9 @@ export function open(provider: CacheKeyProvider, namespace: string, slot: string
     return 'bad';
   }
   if (!env || env.v !== 1 || typeof env.kid !== 'string' || typeof env.nonce !== 'string' || typeof env.ct !== 'string') return 'bad';
-  const nonce = Buffer.from(env.nonce, 'base64url');
-  const ct = Buffer.from(env.ct, 'base64url');
-  if (nonce.length !== 12 || ct.length < 16) return 'bad';
+  const nonce = strictBase64url(env.nonce);
+  const ct = strictBase64url(env.ct);
+  if (!nonce || !ct || nonce.length !== 12 || ct.length < 16) return 'bad';
   const kid = env.kid;
   const key = fromProvider(() => provider.byId(kid));
   if (!key) return 'miss';
@@ -208,6 +208,16 @@ export function open(provider: CacheKeyProvider, namespace: string, slot: string
   } catch {
     return 'bad';
   }
+}
+
+/**
+ * base64url as written by this module and nothing else: only the URL-safe alphabet, no padding, and the
+ * text must be the one encoding of its bytes (Node's decoder ignores stray characters and unused bits).
+ */
+function strictBase64url(text: string): Buffer | undefined {
+  if (!/^[A-Za-z0-9_-]*$/.test(text)) return undefined;
+  const bytes = Buffer.from(text, 'base64url');
+  return bytes.toString('base64url') === text ? bytes : undefined;
 }
 
 /** Marks an object so util.inspect, JSON and String() show only its name. */

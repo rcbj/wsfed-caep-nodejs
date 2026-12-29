@@ -10,7 +10,8 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RISC_EVENTS, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
+import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RISC_EVENTS, StaticCacheKeyProvider, type TrackedSession, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
+import { randomBytes } from 'node:crypto';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -224,29 +225,6 @@ describe('the Shared Signals receiver', () => {
     }
   });
 
-  it('an entry past its lifetime is deleted at the read, by an event lookup as by isTracked; idle timeout is off by default', async () => {
-    const quiet = { info() {}, warn() {}, error() {} };
-    let now = Date.now();
-    const store = new MemorySessionStore();
-    const index = new MemorySessionIndex({ store, now: () => now });
-    const ended: string[] = [];
-    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
-    await r.start();
-    r.stop();
-    await r.track('L-idle', login('idle', 'IDP-idle'));
-    await r.track('L-old', login('old', 'IDP-old'));
-    now += 29 * 24 * 3600_000;
-    assert.equal(await r.isTracked('L-idle'), true, 'no idle timeout by default');
-    now += 2 * 24 * 3600_000;
-    set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:old' });
-    await r.pollOnce();
-    await r.pollOnce();
-    assert.deepEqual(ended, [], 'past the 30-day lifetime: not found');
-    assert.equal(store.size, 1, 'and deleted by that lookup');
-    assert.equal(await r.isTracked('L-idle'), false);
-    assert.equal(store.size, 0);
-  });
-
   it('a SET met with a failing key provider is neither acknowledged nor reported, and ends the session once the provider is back', async () => {
     const quiet = { info() {}, warn() {}, error() {} };
     const real = new RandomCacheKeyProvider();
@@ -268,6 +246,96 @@ describe('the Shared Signals receiver', () => {
     await r.pollOnce();
     assert.deepEqual(ended, ['L-kms']);
     assert.ok(stub.acked.includes(jti));
+  });
+
+  it('review S1: a process that cannot open an index row does not acknowledge; one that can, does', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ik = randomBytes(32);
+    const k1 = randomBytes(32);
+    const store = new MemorySessionStore();
+    const endedA: string[] = [];
+    const endedB: string[] = [];
+    const a = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', ik) }), onEndSessions: (ids) => { endedA.push(...ids); }, log: quiet });
+    const b = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) }), onEndSessions: (ids) => { endedB.push(...ids); }, log: quiet });
+    for (const r of [a, b]) { await r.start(); r.stop(); }
+    await a.track('L-k2', login('rotated', 'IDP-k2'));
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:rotated' });
+    await b.pollOnce();
+    await b.pollOnce();
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'B neither acknowledges nor reports it');
+    assert.deepEqual(endedB, []);
+    await a.pollOnce();
+    await a.pollOnce();
+    assert.deepEqual(endedA, ['L-k2']);
+    assert.ok(stub.acked.includes(jti));
+  });
+
+  it('review S1: a store error leaves the SET for redelivery, and a redelivered SET already applied runs nothing again', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    let broken = true;
+    const inner = new MemorySessionIndex();
+    const index = {
+      add: (s: TrackedSession) => inner.add(s), remove: (id: string) => inner.remove(id), has: (id: string) => inner.has(id),
+      take: (id: string) => inner.take(id), byEmail: (e: string) => inner.byEmail(e), byIdpSession: (s: string) => inner.byIdpSession(s),
+      byPerson: async (p: string) => { if (broken) throw new Error('database down'); return inner.byPerson(p); },
+    };
+    const ended: string[] = [];
+    let handled = 0;
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    r.on(EVENT.accountDisabled, () => { handled += 1; });
+    await r.start();
+    r.stop();
+    broken = false;
+    await r.track('L-db', login('db', 'IDP-db'));
+    broken = true;
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:db' });
+    const token = stub.queue.get(jti)!;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'left for redelivery');
+    broken = false;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-db']);
+    assert.equal(handled, 1);
+    stub.queue.set(jti, token);
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.equal(handled, 1, 'the redelivery ran no handler again');
+    assert.ok(!stub.queue.has(jti), 'and was acknowledged');
+  });
+
+  it('review S2: an account event with a complex subject ends every session of the person, not only the named one', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex(), onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-cx-1', login('cx', 'IDP-cx-1'));
+    await r.track('L-cx-2', login('cx', 'IDP-cx-2'));
+    set(stub, EVENT.accountDisabled, { format: 'complex', user: { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:cx' }, session: { format: 'opaque', id: 'IDP-cx-1' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended.sort(), ['L-cx-1', 'L-cx-2']);
+  });
+
+  it('review: an event still finds and removes a session older than the absolute lifetime; isTracked says no session', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    let now = Date.now();
+    const store = new MemorySessionStore();
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ store, now: () => now }), onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-aged', login('aged', 'IDP-aged'));
+    await r.track('L-asked', login('asked', 'IDP-asked'));
+    now += 31 * 24 * 3600_000;
+    assert.equal(await r.isTracked('L-asked'), false);
+    for (let i = 0; i < 2; i++) set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:aged' });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-aged'], 'reached once');
+    assert.equal(store.size, 0, 'removed');
   });
 
   it('a sign-out racing a revoking event for the same sessions: each session is ended once, and none is left', async () => {

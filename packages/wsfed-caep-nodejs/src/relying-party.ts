@@ -46,6 +46,13 @@ export interface RelyingPartyOptions {
   replayCache?: ReplayCache;
   /** Opt-in: the keys a shared `replayCache`'s ids are hashed with (every process the same). Default none. */
   cacheKeyProvider?: CacheKeyProvider;
+  /**
+   * For a rolling upgrade of an application `replayCache` shared with processes of an earlier version,
+   * which record the raw id: the id is checked and recorded under its hash AND under the raw id, so a
+   * replay is caught in either direction. Default true. Set false once every process is upgraded, so
+   * the cache holds hashes only. The default in-memory cache is never shared and ignores it.
+   */
+  legacyReplayKeys?: boolean;
 }
 
 /** Per sign-in choices. */
@@ -103,7 +110,17 @@ export class RelyingParty {
     this.#idp = idp;
     const cache = options.replayCache ?? new MemoryReplayCache();
     const key = options.cacheKeyProvider;
-    this.#replayCache = { checkAndRecord: (id, expiresAt) => cache.checkAndRecord(slotKey(key, id), expiresAt) };
+    const legacy = options.replayCache !== undefined && options.legacyReplayKeys !== false;
+    this.#replayCache = {
+      checkAndRecord: async (id, expiresAt) => {
+        // The hash first: an unavailable key provider refuses before the raw id is recorded.
+        const hashed = slotKey(key, id);
+        const seen = await cache.checkAndRecord(hashed, expiresAt);
+        if (!legacy) return seen;
+        const seenRaw = await cache.checkAndRecord(id, expiresAt);
+        return seen || seenRaw;
+      },
+    };
   }
 
   /** Builds a relying party from a configuration object and loads the identity provider's metadata. */

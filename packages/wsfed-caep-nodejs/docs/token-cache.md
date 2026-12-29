@@ -14,12 +14,12 @@ Everything on this page is on by default and needs nothing outside the process: 
 | Entries of the built-in `MemorySessionIndex` | Sealed with AES-256-GCM under a random 32-byte key made when its `MemorySessionStore` is built, held in memory only | `cacheKeyProvider` |
 | Entries of a `StoredSessionIndex` over your own store | Plain JSON, as before, and one warning naming `cacheKeyProvider` | `cacheKeyProvider` (opt-in) |
 | Slot and secondary-index keys (session, person, email, IdP session) | HMAC-SHA-256 under the provider's index key; SHA-256 with no provider | `cacheKeyProvider` |
-| Replay-cache ids given to your `replayCache` | SHA-256 of the identity provider and assertion id | `cacheKeyProvider` on `RelyingParty` (opt-in): HMAC-SHA-256 |
+| Replay-cache ids given to your `replayCache` | SHA-256 of the identity provider and assertion id, and (`legacyReplayKeys`, on) the raw id as well | `cacheKeyProvider` on `RelyingParty` (opt-in): HMAC-SHA-256; `legacyReplayKeys: false` once every process is upgraded |
 | Replay-cache ids inside `MemoryReplayCache` | HMAC-SHA-256 under a random key made with the cache | `cacheKeyProvider` |
 | `idleTimeout` | off (`DEFAULT_IDLE_TIMEOUT` is `0`) | opt-in: milliseconds |
 | `absoluteLifetime` | 30 days (`DEFAULT_ABSOLUTE_LIFETIME`) | milliseconds; `0` is off |
 | `lastUsedAt` write-back | at most once a minute, by compare-and-set | none |
-| Size bound | `MemorySessionStore` 100,000 rows, the oldest evicted by insertion order in O(1) each without opening any entry; `MemoryReplayCache` 10,000 live ids, then refused; both checked at the insert | the constructor's `max` |
+| Size bound | `MemorySessionStore` 100,000 rows: ended rows are evicted first, earliest end first, without opening any entry, and an insert is refused when every row is live; `MemoryReplayCache` 10,000 live ids, then refused; both checked at the insert | the constructor's `max` |
 | Ending sessions on Shared Signals | only when the application runs a `SignalsReceiver`; with none, nothing changes. The five `DEFAULT_ENDING_EVENTS`, as before | `endOn`; `MORE_ENDING_EVENTS` is opt-in |
 | Redaction of keys, entries and `ssfClientKey` | on | none |
 | Process hardening (core dumps, locked memory) | not done | none: see *Wiping and dumps* |
@@ -28,9 +28,9 @@ Everything on this page is on by default and needs nothing outside the process: 
 
 An entry is the envelope `{ "v": 1, "kid", "nonce", "ct" }`, serialised as JSON with base64url members. `ct` is the AES-256-GCM ciphertext of the entry with its 16-byte tag appended, from `node:crypto`, under a fresh 12-byte random nonce for every write. The additional authenticated data is the 4-byte big-endian length and the UTF-8 bytes of each of `iya-token-cache/v1`, the index's `namespace` (default `wsfed-caep-nodejs/sessions`), the hashed slot and the `kid`. An entry copied to another slot, another store or another key id does not open.
 
-An entry that is malformed or does not authenticate (tampered, moved to another slot, or a plain entry written before a key was configured) is treated as no session and deleted. An entry with an unknown `kid` is a miss for that read (no session) and is KEPT: during a rolling rotation another process may already hold the new key. Neither of those is an error the application has to handle.
+An entry that is malformed (including base64url that is not the one canonical encoding of its bytes) or does not authenticate (tampered, moved to another slot, or a plain entry written before a key was configured) is treated as no session and deleted. An entry with an unknown `kid` is KEPT: during a rolling rotation another process may already hold the new key. `has()` (`isTracked()`) answers no session for it; `take()` and the lookups an event makes throw `cache_key_unavailable`, so that a sign-out fails visibly and an event is left for another process, or a later delivery, rather than reported as matching nobody.
 
-**A key provider that fails is an error, and deletes nothing.** When `current()`, `byId()` or `indexKey()` throws, or returns a Promise (the methods are synchronous; fetch a key service's keys ahead of use), every session-index read and write (`has`, `isTracked`, `take`, the lookups an event makes, `add`) throws a `WsFedError` with code `cache_key_unavailable` and a fixed message that carries nothing of the provider's own error. The entry stays, and is found again once the provider recovers. The replay cache fails closed: a provider error while checking an assertion, in `MemoryReplayCache` or in the HMAC id the relying party gives your `replayCache`, refuses that sign-in with `cache_key_unavailable`. It never accepts it, and an assertion already recorded is still refused as a replay once the provider is back. A Shared Signals event that meets a failing provider is neither acknowledged nor reported as invalid, so the transmitter delivers it again.
+**A key provider that fails is an error, and deletes nothing.** When `current()`, `byId()` or `indexKey()` throws, or returns a Promise (the methods are synchronous; fetch a key service's keys ahead of use), every session-index read and write (`has`, `isTracked`, `take`, the lookups an event makes, `add`) throws a `WsFedError` with code `cache_key_unavailable` and a fixed message that carries nothing of the provider's own error. The entry stays, and is found again once the provider recovers. The replay cache fails closed: a provider error while checking an assertion, in `MemoryReplayCache` or in the HMAC id the relying party gives your `replayCache`, refuses that sign-in with `cache_key_unavailable`. It never accepts it, and an assertion already recorded is still refused as a replay once the provider is back. A Shared Signals event whose session-index step fails (a key provider error, a row under a key this process does not hold, or your store's error) is neither acknowledged nor reported as invalid, so the transmitter delivers it again; the receiver remembers the ids of the SETs it applied, and applies a redelivered one once.
 
 ## Key providers
 
@@ -78,16 +78,16 @@ A store you supply without `cacheKeyProvider` keeps working as before: entries a
 
 No store is keyed by the application's session id, the person's subject, their email address or the identity provider's session id. Each is `base64url(HMAC-SHA-256(indexKey, namespace NUL field NUL value))`, or SHA-256 of the same with no provider.
 
-**Upgrading changes the slot keys.** The built-in stores are in memory and start empty anyway. A persistent store written by an earlier version is not found by the new hashes: track each session again at its next sign-in. The replay cache's ids also change, so an assertion accepted just before the upgrade could be accepted once more within its few minutes of validity; restart the application between assertions if that matters.
+**Upgrading changes the slot keys.** The built-in stores are in memory and start empty anyway. A persistent store written by an earlier version is not found by the new hashes: track each session again at its next sign-in. The replay cache's ids also change. With an application `replayCache` shared between processes during a rolling upgrade, `legacyReplayKeys` (default on) checks and records each assertion under both its hash and the raw id an earlier version uses, so a replay is caught whichever version sees it first; set it to `false` once every process is upgraded.
 
 ## Lifetimes, checked at the read
 
-Each entry carries `createdAt` and `lastUsedAt`, and the assertion's `expiresAt` when it had one. An entry past any of them is deleted and reported as no session by `has()` (`receiver.isTracked()`, and so `decideSession()`) and by `take()`. Nothing runs on a timer; the size bound stays at the insert.
+Each entry carries `createdAt` and `lastUsedAt`, and the assertion's `expiresAt` when it had one. An entry past any of them is deleted and reported as no session by `has()` (`receiver.isTracked()`, and so `decideSession()`). Nothing runs on a timer; the size bound stays at the insert.
 
 - **`idleTimeout`** (default off; opt-in): the time since `has()` last found the entry. While it is on, `has()` writes `lastUsedAt` back at most once a minute, by compare-and-set against the version it read, so reads stay cheap and a lost race changes nothing.
 - **`absoluteLifetime`** (default 30 days): the time since the entry was written.
 
-An expired entry is deleted at every read, the lookups an event makes included, so an event does not find it. Keep `absoluteLifetime` at least as long as your own sessions (or `0`), and call `isTracked()` on each request, treating false as signed out.
+**A lifetime does not weaken revocation.** The lookups an event makes still return an entry past its lifetimes, so `onEndSessions` is called for it and the receiver then removes it. Call `isTracked()` on each request and treat false as signed out.
 
 ## Revocation on Shared Signals
 
@@ -96,6 +96,7 @@ When the application runs a `SignalsReceiver`, these events end the matching ses
 | Event | Sessions ended |
 |---|---|
 | CAEP `session-revoked` | those started from the IdP session it names; every session of the person when it names none |
+| Every other event below, even with a complex subject that also names a session | every session of the person |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person |
 | Opt-in (`MORE_ENDING_EVENTS`): CAEP `credential-change`, `token-claims-change` | every session of the person |
 | Opt-in (`MORE_ENDING_EVENTS`): RISC `identifier-changed` (also add it to `eventsRequested`) | every session found by the old identifier |

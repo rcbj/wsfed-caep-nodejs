@@ -52,6 +52,30 @@ export function trimTrailingSlashes(s: string): string {
 const POLL_METHOD = 'urn:ietf:rfc:8936';
 /** At most this many sessions are held for Add Subject while the receiver is not running. */
 const MAX_HELD = 10_000;
+/** How many applied SET ids a receiver remembers, to apply a redelivered one once. */
+const MAX_APPLIED = 10_000;
+
+/** The session index failed while acting on a valid SET: leave the SET for redelivery. */
+class Redeliver extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'Redeliver';
+  }
+}
+
+/**
+ * Runs one session-index step for a SET. Any failure (the store's, the key provider's, a row under a
+ * key this process does not hold) becomes `Redeliver`, with a fixed message: never the store's own.
+ */
+async function indexStep<T>(step: () => Promise<T>): Promise<T> {
+  try {
+    return await step();
+  } catch (err) {
+    throw new Redeliver(err instanceof WsFedError && err.code === 'cache_key_unavailable'
+      ? 'the session index\'s key is not to hand'
+      : 'the session index failed');
+  }
+}
 
 /** One verified event, as handed to the application. */
 export interface SignalEvent {
@@ -161,6 +185,8 @@ export class SignalsReceiver {
    * and their localId replaced, by the SHA-256 slot hash: only the person and email are needed.
    */
   readonly #beforeStart = new Map<string, TrackedSession>();
+  /** The SETs applied here, by jti, most recent last; a redelivery of one is applied once. */
+  readonly #applied = new Set<string>();
   #ack: string[] = [];
   #errs: Record<string, { err: string; description: string }> = {};
   readonly #handlers = new Map<string, Array<(e: SignalEvent) => void | Promise<void>>>();
@@ -462,9 +488,11 @@ export class SignalsReceiver {
         await this.#handle(jti, token);
         this.#ack.push(jti);
       } catch (err) {
-        // The session index's key provider is down: the SET is valid and could not be acted on yet.
-        // Neither acknowledged nor reported, so the transmitter delivers it again.
-        if (err instanceof WsFedError && err.code === 'cache_key_unavailable') {
+        // The SET is valid, and the session index could not be read or changed (its store failed,
+        // its key provider failed, or a row is under a key this process does not hold). Neither
+        // acknowledged nor reported, so the transmitter delivers it again: reporting it would make the
+        // transmitter drop a revocation (RFC 8936 section 2.4).
+        if (err instanceof Redeliver) {
           this.#o.log.warn(`ssf: SET ${jti} left for redelivery: ${err.message}`);
           continue;
         }
@@ -496,9 +524,11 @@ export class SignalsReceiver {
     const events = payload.events as Record<string, Record<string, unknown>> | undefined;
     if (!events || typeof events !== 'object' || !Object.keys(events).length) throw new WsFedError('validation', 'the SET carries no events');
 
+    // A redelivery of a SET already applied here: acknowledged again, applied once.
+    if (this.#applied.has(jti)) return;
     for (const [type, body] of Object.entries(events)) {
       const subject = subjectOf(payload.sub_id ?? (body as Record<string, unknown>)?.subject, this.#config!.issuer);
-      const sessions = await this.#sessionsFor(type, subject);
+      const sessions = await indexStep(() => this.#sessionsFor(type, subject));
       const ends = this.#o.endOn.includes(type) && sessions.length > 0;
       const event: SignalEvent = {
         type, payload: body ?? {}, subject, jti, sessions, ended: ends,
@@ -515,7 +545,7 @@ export class SignalsReceiver {
           this.#o.log.error(`ssf: onEndSessions threw for ${type} (SET ${jti} is still acknowledged): ${(err as Error).message}`);
           event.ended = false;
         }
-        if (event.ended) for (const id of sessions) await this.#forget(id);
+        if (event.ended) for (const id of sessions) await indexStep(() => this.#forget(id));
       }
       // A handler's failure is the APPLICATION's, not the SET's: it is logged, the other handlers still
       // run, and the SET is still acknowledged. Reporting it in setErrs would tell the transmitter a valid
@@ -528,18 +558,18 @@ export class SignalsReceiver {
         }
       }
     }
+    if (this.#applied.size >= MAX_APPLIED) this.#applied.delete(this.#applied.values().next().value!);
+    this.#applied.add(jti);
   }
 
   /**
-   * The local sessions an event names. A session event with an IdP session names only the local
-   * sessions started from it; otherwise every local session of the person (by subject, then email).
+   * The local sessions an event names. A CAEP session-revoked with an IdP session names only the local
+   * sessions started from it. Every other event names every local session of the person (by subject,
+   * then email), whatever session a complex subject also names: an account event is about the account.
    */
   async #sessionsFor(type: string, subject: SubjectRef): Promise<string[]> {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return [];
-    if (subject.idpSession) {
-      const found = await this.#index.byIdpSession(subject.idpSession);
-      if (found.length || type === EVENT.sessionRevoked) return found;
-    }
+    if (type === EVENT.sessionRevoked && subject.idpSession) return this.#index.byIdpSession(subject.idpSession);
     if (subject.person) return this.#index.byPerson(subject.person);
     if (subject.email) return this.#index.byEmail(subject.email);
     return [];
@@ -655,7 +685,6 @@ function eventNames(value: unknown): string[] | undefined {
   return value.filter((item) => item !== undefined && item !== null).map(String);
 }
 
-/** The subject identifier events about this session's person carry: `iss_sub`, else `email`. */
 /**
  * What an error answer says, for a message or a log line: its `err` or `error` code when that is a
  * short token, else nothing. Never the body itself, which may echo a credential or a subject.
@@ -666,6 +695,7 @@ function errorName(json: unknown): string {
   return /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? code : '(no error code)';
 }
 
+/** The subject identifier events about this session's person carry: `iss_sub`, else `email`. */
 function subjectForSession(session: TrackedSession, issuer: string): Record<string, string> | undefined {
   if (session.person && issuer) return { format: 'iss_sub', iss: issuer, sub: session.person };
   if (session.email) return { format: 'email', email: session.email };

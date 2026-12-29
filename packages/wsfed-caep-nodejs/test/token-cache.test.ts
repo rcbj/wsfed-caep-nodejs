@@ -185,18 +185,15 @@ describe('token cache: sealed entries and hashed slots', () => {
     assert.equal(a.has('local-s'), false);
   });
 
-  it('keeps the size bound at the insert: the oldest go, in insertion order, and eviction reads no entry (C5)', () => {
+  it('keeps the size bound at the insert, and eviction reads no entry (C5)', () => {
     let opened = 0;
     const inner = new RandomCacheKeyProvider();
     const counting = { current: () => inner.current(), indexKey: () => inner.indexKey(), byId: (kid: string) => { opened += 1; return inner.byId(kid); } };
     const store = new MemorySessionStore(3);
     const index = new MemorySessionIndex({ store, cacheKeyProvider: counting });
-    for (let i = 1; i <= 500; i++) index.add(session(String(i)));
+    for (let i = 1; i <= 500; i++) index.add(session(String(i), { expiresAt: new Date(Date.now() - 1) }));
     assert.equal(opened, 0, 'no entry was opened to evict');
     assert.equal(store.size, 3);
-    assert.equal(index.has('local-497'), false, 'the oldest went');
-    assert.equal(index.has('local-498'), true);
-    assert.equal(index.has('local-500'), true);
   });
 
   it('a key provider that fails throws cache_key_unavailable, deletes nothing, and the entry is found once it recovers (C1)', async () => {
@@ -267,7 +264,7 @@ describe('token cache: sealed entries and hashed slots', () => {
     const b = new StoredSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) });
     await a.add(session('rot'));
     assert.equal(await b.has('local-rot'), false, 'B does not know k2 yet');
-    assert.deepEqual(await b.byPerson('urn:uuid:person-rot'), []);
+    await assert.rejects(b.byPerson('urn:uuid:person-rot'), (e: unknown) => e instanceof WsFedError && e.code === 'cache_key_unavailable', 'an event lookup reports the miss');
     assert.equal(store.rows.size, 1, 'the entry survives');
     assert.equal(await a.has('local-rot'), true, 'A still reads it');
   });
@@ -444,12 +441,12 @@ describe('token cache: the replay cache', () => {
     const seen: string[] = [];
     const cache: ReplayCache = { checkAndRecord: (id) => { seen.push(id); return false; } };
     const config = { realm: REALM, replyUrl: REPLY, privateKey: RP_KEY, certificate: RP_CERT, idpMetadata: idpMetadata(), allowUnsolicited: true };
-    const rp = await RelyingParty.create(config, { replayCache: cache });
+    const rp = await RelyingParty.create(config, { replayCache: cache, legacyReplayKeys: false });
     const who = await rp.handleReply({ method: 'POST', url: '/wsfed', body: { wa: 'wsignin1.0', wresult: wresult() } }, {});
     assert.equal(seen.length, 1);
     assert.ok(!seen[0]!.includes(who.assertionId));
     assert.equal(seen[0], createHash('sha256').update(`${who.issuer} ${who.assertionId}`).digest('base64url'));
-    const keyed = await RelyingParty.create(config, { replayCache: cache, cacheKeyProvider: new RandomCacheKeyProvider() });
+    const keyed = await RelyingParty.create(config, { replayCache: cache, cacheKeyProvider: new RandomCacheKeyProvider(), legacyReplayKeys: false });
     const again = await keyed.handleReply({ method: 'POST', url: '/wsfed', body: { wa: 'wsignin1.0', wresult: wresult() } }, {});
     assert.notEqual(seen[1], createHash('sha256').update(`${again.issuer} ${again.assertionId}`).digest('base64url'));
   });
@@ -486,7 +483,7 @@ describe('token cache: the replay cache fails closed', () => {
     const ids = new Set<string>();
     let asked = 0;
     const cache: ReplayCache = { checkAndRecord: (id) => { asked += 1; const had = ids.has(id); ids.add(id); return had; } };
-    const rp = await RelyingParty.create(config, { replayCache: cache, cacheKeyProvider: provider });
+    const rp = await RelyingParty.create(config, { replayCache: cache, cacheKeyProvider: provider, legacyReplayKeys: false });
     const seen = wresult();
     await reply(rp, seen);
     state.down = true;

@@ -161,7 +161,7 @@ await signals.untrack(session.id);
   A `session-revoked` naming an IdP session ends only the local sessions started from it. An account event (`account-disabled`, `account-purged`, `credential-compromise`, `sessions-revoked`) ends all of the person's local sessions; `MORE_ENDING_EVENTS` (`credential-change`, `token-claims-change`, `identifier-changed`) does too when added to `endOn`. `endOn` changes which types end sessions; every event also goes to the `on(type)` handlers.
 - **Handlers, one per event type.** `on(EVENT.x, handler)` for any of CAEP's eight and RISC's fourteen types (`EVENT`, `CAEP_EVENTS`, `RISC_EVENTS`), or `'*'` for all. Handlers run after the SET is verified and before it is acknowledged. One that throws is logged, and the SET is still acknowledged. **[Handling CAEP and RISC events](docs/signals.md)** lists every type, its members, its default and a handler for each.
 - **Several processes.** The default `MemorySessionIndex` is one process's memory. Give every process the same `sessionIndex` (a `StoredSessionIndex` over a table or Redis, with a `cacheKeyProvider` every process holds), and run the receiver in one of them, so an event ends sessions wherever they were created.
-- **Session state.** The index's entries are sealed with AES-256-GCM (by default under a random key held in memory), keyed by hashes, and end after `absoluteLifetime` (30 days; `idleTimeout` is opt-in), deleted at the read. **[Session state: how it is kept](docs/token-cache.md)** lists every option and default.
+- **Session state.** The index's entries are sealed with AES-256-GCM (by default under a random key held in memory), keyed by hashes, and are no session to `isTracked()` after `absoluteLifetime` (30 days; `idleTimeout` is opt-in); an event still finds and removes them. **[Session state: how it is kept](docs/token-cache.md)** lists every option and default.
 - **Authentication.** Use `tls.cert`/`tls.key` (mutual TLS), or `headers()` to supply an `authorization` header for a transmitter that wants a token.
 
 ## Concurrency and sharing
@@ -193,7 +193,7 @@ npx wsfed-caep-nodejs metadata --config wsfed.json --out rp-metadata.xml
 | | |
 |---|---|
 | `RelyingParty.fromFile(path, overrides?, options?)` | Read a JSON configuration (paths relative to it) and load the IdP metadata. |
-| `RelyingParty.create(config, { baseDir?, replayCache?, cacheKeyProvider? })` | The same from an object. `cacheKeyProvider` (opt-in) keys the hash a shared `replayCache` is given. |
+| `RelyingParty.create(config, { baseDir?, replayCache?, cacheKeyProvider?, legacyReplayKeys? })` | The same from an object. `cacheKeyProvider` (opt-in) keys the hash a shared `replayCache` is given; `legacyReplayKeys` (default true) also checks and records the raw id an earlier version uses, for a rolling upgrade. |
 | `rp.login({ relayState?, forceAuthn?, freshness?, authenticationMethod?, homeRealm?, params? })` | A `wsignin1.0` request: `{ id, url, wctx }`. Redirect to `url`; keep `id`. `params` adds query parameters of the identity provider's own (e.g. `login_hint`). |
 | `rp.handleReply({ method, url, body? }, { requestId? })` | Validate the sign-in response; resolves to a `WsFedLogin`. `body` is the raw form text or a parsed object. |
 | `rp.isSignOutCleanup({ method, url, body? })` | Whether the request is `wsignoutcleanup1.0` (or `wsignout1.0`). |

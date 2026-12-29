@@ -8,6 +8,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { open, RandomCacheKeyProvider, redacted, seal, slotKey, type CacheKeyProvider } from '../cache-crypto.ts';
+import { WsFedError } from '../errors.ts';
 import type { WsFedLogin } from '../token.ts';
 
 /** What one of the application's sessions is known by, read from the WS-Federation sign-in that started it. */
@@ -47,8 +48,9 @@ export type SessionField = 'person' | 'email' | 'idpSession';
 /**
  * One row of a session store. `data` is the entry: sealed (`{ v: 1, kid, nonce, ct }`) when the index
  * has a key provider, plain JSON otherwise. `slot` and the three index members are hashes, never the
- * raw values. `notAfter` (milliseconds) is when the entry ends whatever happens, for a store's size
- * bound only.
+ * raw values. `notAfter` (milliseconds) is the earliest of the entry's ends (assertion, absolute
+ * lifetime, idle timeout as of its last write), plain and identifier-free, so a store's size bound can
+ * evict ended rows first without opening any.
  */
 export interface SessionRow {
   slot: string;
@@ -88,13 +90,17 @@ export interface SessionStore {
 
 /**
  * The built-in store: one process's memory, at most `max` rows. An insert that would pass the bound
- * evicts the oldest rows, by insertion order, in O(1) each, reading no entry. It makes its own random cache key when it is
- * built, so several `MemorySessionIndex` instances over one store share it without configuration.
+ * evicts rows past their `notAfter`, earliest first (a heap, O(log n) each, opening no entry), and
+ * REFUSES the insert when every row is live: a live row names a live session, and dropping it would let
+ * a revocation miss that session. It makes its own random cache key when it is built, so several
+ * `MemorySessionIndex` instances over one store share it without configuration.
  */
 export class MemorySessionStore implements SessionStore {
   readonly #rows = new Map<string, SessionRow>();
   readonly #by: Record<SessionField, Map<string, Set<string>>> = { person: new Map(), email: new Map(), idpSession: new Map() };
   readonly #max: number;
+  /** Min-heap of [notAfter, slot, version]; an item whose row has changed or gone is skipped. */
+  #ends: Array<[number, string, number]> = [];
   readonly #key = new RandomCacheKeyProvider();
   /**
    * One sequence for every write, starting at a random point, so a version is never given twice: not
@@ -123,8 +129,11 @@ export class MemorySessionStore implements SessionStore {
   }
 
   put(row: SessionRowInput): void {
-    if (!this.#rows.has(row.slot)) {
-      while (this.#rows.size >= this.#max) this.#drop(this.#rows.keys().next().value!);
+    if (!this.#rows.has(row.slot) && this.#rows.size >= this.#max) {
+      this.#evictEnded(Date.now());
+      if (this.#rows.size >= this.#max) {
+        throw new Error(`the session index holds ${this.#max} live sessions and cannot record another`);
+      }
     }
     this.#drop(row.slot);
     this.#write({ ...row, version: ++this.#version });
@@ -149,8 +158,63 @@ export class MemorySessionStore implements SessionStore {
     return [...(this.#by[field].get(hash) ?? [])].map((s) => ({ ...this.#rows.get(s)! }));
   }
 
+  /** Drops rows whose notAfter has passed, earliest first, until there is room. */
+  #evictEnded(now: number): void {
+    while (this.#rows.size >= this.#max && this.#ends.length) {
+      const [at, slot, version] = this.#ends[0]!;
+      const row = this.#rows.get(slot);
+      if (row && row.version === version && row.notAfter === at) {
+        if (at > now) return;
+        this.#drop(slot);
+      }
+      this.#pop();
+    }
+  }
+
+  #push(item: [number, string, number]): void {
+    const h = this.#ends;
+    h.push(item);
+    let i = h.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (h[p]![0] <= h[i]![0]) break;
+      [h[p], h[i]] = [h[i]!, h[p]!];
+      i = p;
+    }
+  }
+
+  #pop(): void {
+    const h = this.#ends;
+    const last = h.pop()!;
+    if (!h.length) return;
+    h[0] = last;
+    let i = 0;
+    for (;;) {
+      const l = 2 * i + 1;
+      const r = l + 1;
+      let m = i;
+      if (l < h.length && h[l]![0] < h[m]![0]) m = l;
+      if (r < h.length && h[r]![0] < h[m]![0]) m = r;
+      if (m === i) return;
+      [h[m], h[i]] = [h[i]!, h[m]!];
+      i = m;
+    }
+  }
+
   #write(row: SessionRow): void {
     this.#rows.set(row.slot, row);
+    if (row.notAfter !== undefined) {
+      // Items of rewritten rows are stale: rebuild once they outnumber the rows.
+      if (this.#ends.length > 2 * this.#rows.size + 1024) {
+        const live = this.#ends.filter(([at, slot, version]) => {
+          const r = this.#rows.get(slot);
+          return r && r.version === version && r.notAfter === at;
+        });
+        this.#ends = [];
+        for (const item of live) this.#push(item);
+      }
+      this.#push([row.notAfter, row.slot, row.version]);
+    }
     for (const f of ['person', 'email', 'idpSession'] as const) {
       const h = row[f];
       if (h === undefined) continue;
@@ -250,7 +314,11 @@ class IndexCore {
 
   #row(slot: string, e: Entry): SessionRowInput {
     const text = JSON.stringify(e);
-    const ends = [e.expiresAt, this.#absolute ? e.createdAt + this.#absolute : undefined].filter((x): x is number => x !== undefined);
+    const ends = [
+      e.expiresAt,
+      this.#absolute ? e.createdAt + this.#absolute : undefined,
+      this.#idle ? e.lastUsedAt + this.#idle : undefined,
+    ].filter((x): x is number => x !== undefined);
     return {
       slot,
       data: this.#key ? seal(this.#key, this.#ns, slot, text) : text,
@@ -261,20 +329,18 @@ class IndexCore {
     };
   }
 
-  /**
-   * The live entry in a row, or undefined: the row is deleted when it is worthless (malformed, does not
-   * authenticate, or has ended), and kept on a miss (its key is not to hand for this read).
-   */
-  #read(row: SessionRow, now: number, drop = true): Entry | undefined {
+  /** Whether an entry has passed any of its ends. */
+  #ended(e: Entry, now: number): boolean {
+    return (e.expiresAt !== undefined && e.expiresAt <= now)
+      || (this.#absolute !== 0 && e.createdAt + this.#absolute <= now)
+      || (this.#idle !== 0 && e.lastUsedAt + this.#idle <= now);
+  }
+
+  /** The entry, or throws when its key is not to hand (the row stays); `bad` for a worthless row. */
+  #opened(row: SessionRow): Entry | 'bad' {
     const d = this.#decode(row);
-    if (d === 'miss') return undefined;
-    const e = d === 'bad' ? undefined : d;
-    const live = e && !(e.expiresAt !== undefined && e.expiresAt <= now)
-      && !(this.#absolute && e.createdAt + this.#absolute <= now)
-      && !(this.#idle && e.lastUsedAt + this.#idle <= now);
-    if (live) return e;
-    if (drop) quietly(this.#store.delete(row.slot, row.version));
-    return undefined;
+    if (d === 'miss') throw new WsFedError('cache_key_unavailable', 'an index entry is sealed under a key this process does not hold');
+    return d;
   }
 
   #decode(row: SessionRow): Entry | 'bad' | 'miss' {
@@ -313,13 +379,23 @@ class IndexCore {
     return then(this.#store.delete(this.#slot(localId)), () => undefined);
   }
 
+  /**
+   * Whether the session is tracked and live. An entry that is worthless or has ended is deleted and is
+   * no session; one under a key this process does not hold (a rolling rotation) is no session for this
+   * read and is kept.
+   */
   has(localId: string): Maybe<boolean> {
     const slot = this.#slot(localId);
     return then(this.#store.get(slot), (row) => {
       if (!row) return false;
       const now = this.#now();
-      const e = this.#read(row, now);
-      if (!e) return false;
+      const d = this.#decode(row);
+      if (d === 'miss') return false;
+      if (d === 'bad' || this.#ended(d, now)) {
+        quietly(this.#store.delete(row.slot, row.version));
+        return false;
+      }
+      const e = d;
       if (this.#idle && now - e.lastUsedAt >= TOUCH_MS) quietly(this.#touch(row, { ...e, lastUsedAt: now }));
       return true;
     });
@@ -339,8 +415,11 @@ class IndexCore {
     const slot = this.#slot(localId);
     return then(this.#store.get(slot), (row) => {
       if (!row) return undefined;
-      // Opened before the delete: a key provider that fails throws here and the row stays.
-      const e = this.#read(row, this.#now(), false);
+      // Opened before the delete: a key provider that fails, or a key this process does not hold,
+      // throws here and the row stays. An entry is returned whatever its age, so a revocation that
+      // found it removes it whole.
+      const opened = this.#opened(row);
+      const e = opened === 'bad' ? undefined : opened;
       return then(this.#store.delete(slot, row.version), (removed): Maybe<TrackedSession | undefined> => {
         // Another writer changed the row between the read and the delete (a lastUsedAt write-back):
         // read it again. Gone altogether means someone else took it, and only one taker gets it.
@@ -354,15 +433,24 @@ class IndexCore {
     });
   }
 
-  /** The live sessions whose `field` is `value`. An ended entry, or one that does not open, is deleted. */
+  /**
+   * The sessions whose `field` is `value`, for an event: an entry past its lifetimes is STILL returned
+   * (the application's own session may outlive it, and a revocation must reach it); the receiver removes
+   * it after `onEndSessions`. A worthless row is deleted. A row under a key this process does not hold
+   * throws `cache_key_unavailable`, so the receiver leaves the event for redelivery rather than report
+   * that nobody matched.
+   */
   find(field: SessionField, value: string): Maybe<string[]> {
     const hash = this.#hash(field, value)!;
     return then(this.#store.find(field, hash), (rows) => {
-      const now = this.#now();
       const out: string[] = [];
       for (const row of rows) {
-        const e = this.#read(row, now);
-        if (e && e[field] === value) out.push(e.localId);
+        const e = this.#opened(row);
+        if (e === 'bad') {
+          quietly(this.#store.delete(row.slot, row.version));
+          continue;
+        }
+        if (e[field] === value) out.push(e.localId);
       }
       return out;
     });
