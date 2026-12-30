@@ -768,7 +768,8 @@ describe('the Shared Signals receiver', () => {
         now: () => clock.r, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet,
       });
       const slotOf = (localId: string) => slotKey(writerKey, `${NS}\u0000session\u0000${localId}`);
-      return { writer, resealer, reader, ended, slotOf };
+      const hashOf = (what: string, value: string) => slotKey(writerKey, `${NS}\u0000${what}\u0000${value}`);
+      return { writer, resealer, reader, ended, slotOf, hashOf };
     }
 
     const who = (p: string) => ({ localId: '', person: `urn:uuid:${p}` });
@@ -934,6 +935,34 @@ describe('the Shared Signals receiver', () => {
       assert.equal(await reader.isTracked('L-uown-other'), true);
       assert.ok(!stub.acked.includes(jti), 'the unreadable row leaves the SET for redelivery');
       stub.queue.delete(jti);
+    });
+
+    it('a row whose entry contradicts its column is not followed to an owner by its clear person column; a row that only cannot be opened is', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      const store = new MemorySessionStore();
+      const { writer, reader, ended, slotOf, hashOf } = setup(store, clock);
+      await reader.start();
+      reader.stop();
+      // A, readable here; B, readable here, whose clear columns are forged: its sid column names a sid
+      // its entry does not carry, and its person column is A's hash.
+      await reader.track('L-fa-1', login('fa', 'IDP-fa-1'));
+      await reader.track('L-fb-1', login('fb', 'IDP-fb-1'));
+      const a = store.get(slotOf('L-fa-1'))!;
+      const b = store.get(slotOf('L-fb-1'))!;
+      store.compareAndSet(b.slot, b.version, { ...b, person: a.person, idpSession: hashOf('idpSession', 'IDP-forged') });
+      const forged = set(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-forged' } });
+      await reader.pollOnce();
+      assert.deepEqual(ended, [], 'A\'s sessions are not reached through the forged column');
+      assert.equal(await reader.isTracked('L-fa-1'), true);
+      assert.ok(!stub.acked.includes(forged), 'the mis-filed row leaves the SET for redelivery');
+      stub.queue.delete(forged);
+      // Control: a row that only cannot be opened is still followed to its owner.
+      writer.add({ ...who('fc'), localId: 'L-fc-foreign', idpSession: 'IDP-fc-1' });
+      await reader.track('L-fc-ok', login('fc', 'IDP-fc-2'));
+      const plain = set(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-fc-1' } });
+      await reader.pollOnce();
+      assert.deepEqual(ended, ['L-fc-ok']);
+      stub.queue.delete(plain);
     });
 
     it('a row that changes between the read and the delete is not deleted blindly', async () => {
