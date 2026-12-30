@@ -5,14 +5,14 @@
 # `docker build --target test` runs the suite in the Node image. That stage is not a parent of the
 # demo image, so `docker build .` and `docker compose build` do not run it.
 # The demo image compiles the library, then keeps the compiled library, its runtime dependencies
-# (xml-crypto and @xmldom/xmldom, and iya-pep, the optional peer the demo's package.json pins to a commit),
+# (jose, xml-crypto, xml-encryption and @xmldom/xmldom, and iya-pep, the optional peer the demo's package.json pins to a commit),
 # the demo (Node runs server.ts as it is), and the sources `node scripts/configure-iya-sts.ts` needs.
 # The iya-sts listener CA trust chain IS in the image: idpCa's file, demo/generated/idp-ca.pem, which
 # the install script (scripts/configure-iya-sts.ts) wrote before the build. The key pair and both
 # metadata documents are NOT: compose mounts demo/generated at /app/demo/generated, and the live
 # sign-in mounts them one file each.
 # 24.22.1: the 21 October 2026 security release, which fixes HTTP2Shell / Node2Shell (CVE-2026-111497).
-FROM node:26.13.1-alpine AS test
+FROM node:26.15.1-alpine AS test
 WORKDIR /src
 COPY package.json package-lock.json VERSION ./
 COPY packages/wsfed-caep-nodejs/package.json packages/wsfed-caep-nodejs/
@@ -35,7 +35,7 @@ RUN node scripts/ensure-iya-pep.mjs && npm test \
  && node --check packages/wsfed-caep-nodejs/examples/node-http.mjs \
  && node scripts/version.mjs --check-manifests
 
-FROM node:26.13.1-alpine AS build
+FROM node:26.15.1-alpine AS build
 WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/wsfed-caep-nodejs/package.json packages/wsfed-caep-nodejs/
@@ -50,7 +50,7 @@ COPY packages/wsfed-caep-nodejs/tsconfig.json packages/wsfed-caep-nodejs/
 COPY packages/wsfed-caep-nodejs/src packages/wsfed-caep-nodejs/src
 RUN npm run build -w packages/wsfed-caep-nodejs
 
-FROM node:26.13.1-alpine
+FROM node:26.15.1-alpine
 ENV NODE_ENV=production
 WORKDIR /app
 COPY package.json package-lock.json ./

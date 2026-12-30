@@ -1,6 +1,6 @@
 {
   "name": "wsfed-caep-nodejs",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Server-side WS-Federation relying party for Node.js: the passive requestor profile (wsignin1.0, wsignout1.0, wsignoutcleanup1.0) with SAML 2.0 assertions validated strictly, and a CAEP and RISC (Shared Signals) receiver that ends sessions. TypeScript, usable from JavaScript.",
   "homepage": "https://rcbj.github.io/wsfed-caep-nodejs/",
   "repository": {
@@ -58,7 +58,9 @@
   },
   "dependencies": {
     "@xmldom/xmldom": "^0.9.12",
-    "xml-crypto": "^6.4.0"
+    "jose": "^6.3.1",
+    "xml-crypto": "^6.4.0",
+    "xml-encryption": "^6.0.2"
   },
   "peerDependencies": {
     "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2"
@@ -69,9 +71,9 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "iya-pep": "github:rcbj/iya-pep-nodejs#47d94f54c4b6c31f3368900c28b9b0f835dccfd2",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "author": "Iya CyberSecurity Solutions, LLC",
   "publishConfig": {

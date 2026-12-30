@@ -6,6 +6,7 @@
     - { title: Signature and encryption algorithms, url: /algorithms.html }
     - { title: Server-side guide, url: /guide.html }
     - { title: Handling CAEP and RISC events, url: /signals.html }
+    - { title: "Session state: how it is kept", url: /token-cache.html }
     - { title: Configuration and API reference, url: /reference.html }
     - { title: TypeScript API (TypeDoc), url: /api/ }
     - { title: Setting up iya-sts, url: /configure.html }

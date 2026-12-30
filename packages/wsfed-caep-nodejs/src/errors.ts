@@ -17,6 +17,8 @@
  * - `replay`: the assertion has been accepted before.
  * - `decryption`: an encrypted assertion, NameID or attribute could not be decrypted.
  * - `ssf`: the Shared Signals transmitter could not be found, or its stream created or polled.
+ * - `cache_key_unavailable`: the session index's or replay cache's key provider failed (threw, or
+ *   returned a Promise). Nothing was deleted; a sign-in is refused. Retry once the provider is back.
  */
 export type WsFedErrorCode =
   | 'config'
@@ -27,7 +29,8 @@ export type WsFedErrorCode =
   | 'validation'
   | 'replay'
   | 'decryption'
-  | 'ssf';
+  | 'ssf'
+  | 'cache_key_unavailable';
 
 /** Every failure this module reports is one of these. */
 export class WsFedError extends Error {

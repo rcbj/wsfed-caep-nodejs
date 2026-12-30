@@ -143,6 +143,52 @@ describe('every key method and content cipher', () => {
     uniform(() => open(xml.replace(/<xenc:EncryptedKey>[\s\S]*<\/xenc:EncryptedKey>/, ''), key));
   });
 
+  it('refuses an XML Encryption element\'s look-alike in another namespace, on both routes', () => {
+    const key = KEYS.rsa!;
+    const pub = createPublicKey(key);
+    // An rsa-1_5 EncryptionMethod in another namespace before the real one, with a PKCS#1 v1.5 key.
+    for (const cipher of ['aes128-cbc', 'aes256-cbc', 'aes128-gcm', 'aes256-gcm'] as const) {
+      uniform(() => open(encryptXml(PLAIN, pub, { cipher, pkcs1LookalikeMethod: true }), key, true));
+    }
+    const lookalike = (xml: string, at: string, element: string) => {
+      assert.ok(xml.includes(at), at);
+      return xml.replace(at, `${at}${element}`);
+    };
+    const OAEP_METHOD = '<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#rsa-oaep">';
+    for (const cipher of ['aes256-gcm', 'aes192-gcm', 'aes128-cbc'] as const) {
+      for (const digest of ['sha256', 'sha384']) {
+        const xml = encryptXml(PLAIN, pub, { cipher, oaep: { digest, mgf: 'sha256' } });
+        assert.equal(open(xml, key, true), PLAIN);
+        // A DigestMethod, an MGF, an OAEPparams in another namespace, ahead of the real ones.
+        uniform(() => open(lookalike(xml, OAEP_METHOD, '<f:DigestMethod xmlns:f="urn:x" Algorithm="http://www.w3.org/2001/04/xmlenc#sha512"/>'), key, true));
+        uniform(() => open(lookalike(xml, OAEP_METHOD, '<f:MGF xmlns:f="urn:x" Algorithm="http://www.w3.org/2009/xmlenc11#mgf1sha512"/>'), key, true));
+        uniform(() => open(lookalike(xml, OAEP_METHOD, '<f:OAEPparams xmlns:f="urn:x">AAAA</f:OAEPparams>'), key, true));
+        // A CipherValue in another namespace, in the EncryptedKey's CipherData and in the EncryptedData's.
+        for (const cd of [...xml.matchAll(/<xenc:CipherData>/g)].map((m) => m.index!)) {
+          const at = cd + '<xenc:CipherData>'.length;
+          uniform(() => open(`${xml.slice(0, at)}<f:CipherValue xmlns:f="urn:x">AAAA</f:CipherValue>${xml.slice(at)}`, key, true));
+        }
+        // An EncryptionMethod in another namespace in the EncryptedData.
+        uniform(() => open(lookalike(xml, 'Type="http://www.w3.org/2001/04/xmlenc#Element">', '<f:EncryptionMethod xmlns:f="urn:x" Algorithm="http://www.w3.org/2009/xmlenc11#aes128-gcm"/>'), key, true));
+      }
+    }
+  });
+
+  it('refuses an MGF under rsa-oaep-mgf1p whatever the content cipher and OAEP digest', () => {
+    const key = KEYS.rsa!;
+    const pub = createPublicKey(key);
+    const MGF1P = 'http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p';
+    for (const cipher of ['aes256-gcm', 'aes192-gcm', 'aes128-cbc'] as const) {
+      for (const digest of ['sha1', 'sha256', 'sha384']) {
+        // rsa-oaep-mgf1p with this DigestMethod: MGF1 is SHA-1.
+        const withMgf = encryptXml(PLAIN, pub, { cipher, oaep: { digest, mgf: 'sha1' } }).replace('http://www.w3.org/2009/xmlenc11#rsa-oaep"', `${MGF1P}"`);
+        uniform(() => open(withMgf, key, true));
+        const without = withMgf.replace(/<xenc11:MGF [^>]*\/>/, '');
+        assert.equal(open(without, key, true), PLAIN, `${cipher} ${digest}`);
+      }
+    }
+  });
+
   it('guard: every key method the library accepts, with every content cipher, has a passing test', () => {
     const expected: string[] = [];
     for (const key of Object.values(KEYS)) {
