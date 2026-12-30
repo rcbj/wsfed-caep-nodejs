@@ -88,7 +88,7 @@ interface RetryItem {
   txn?: string | undefined;
   /**
    * Set when the event goes on the retry list: only sessions created at or before this (milliseconds:
-   * the SET's `iat`, or its first failure when it has no `iat`, plus `retryClockSkewMs`) are ended when
+   * the earlier of the SET's `iat` and its first failure here, plus `retryClockSkewMs`) are ended when
    * it is applied again, so a later sign-in is not ended by an old event.
    */
   createdBy?: number | undefined;
@@ -707,7 +707,10 @@ export class SignalsReceiver {
     this.#failing.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: REFUSED_FOR_RETRY };
     for (const listed of remaining) {
-      const item = { ...listed, createdBy: (listed.iat === undefined ? first : listed.iat * 1000) + this.#retrySkew };
+      // The earlier of the SET's iat and its first failure here: an iat that is skewed late, or missing,
+      // cannot widen what a late re-apply ends.
+      const since = listed.iat === undefined ? first : Math.min(listed.iat * 1000, first);
+      const item = { ...listed, createdBy: since + this.#retrySkew };
       if (this.#retry.length >= this.#retryListSize) {
         this.#retry.shift();
         if (!this.#retryDropping) this.#o.log.error(RETRY_LIST_FULL);

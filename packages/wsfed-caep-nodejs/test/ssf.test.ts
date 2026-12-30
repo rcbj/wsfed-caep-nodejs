@@ -10,7 +10,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RISC_EVENTS, StaticCacheKeyProvider, type TrackedSession, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
+import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RISC_EVENTS, StaticCacheKeyProvider, type TrackedSession, type SessionField, type LookupOptions, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
 import { randomBytes } from 'node:crypto';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
@@ -81,6 +81,16 @@ const login = (person: string, sessionIndex: string): WsFedLogin => ({
   attributes: { 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier': [`urn:uuid:${person}`], 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress': [`${person}@example.com`] },
   attributeFriendlyNames: {}, sessionIndex,
 });
+
+/** A MemorySessionIndex whose take() and lookup() run a hook first (to fail on demand). */
+function hooked(inner: MemorySessionIndex, hooks: { take?: (id: string) => void; lookup?: () => void }) {
+  return {
+    add: (x: TrackedSession) => inner.add(x), remove: (id: string) => inner.remove(id), has: (id: string) => inner.has(id),
+    byPerson: (p: string) => inner.byPerson(p), byEmail: (e: string) => inner.byEmail(e), byIdpSession: (x: string) => inner.byIdpSession(x),
+    take: async (id: string) => { hooks.take?.(id); return inner.take(id); },
+    lookup: async (f: SessionField, v: string, o?: LookupOptions) => { hooks.lookup?.(); return inner.lookup(f, v, o); },
+  };
+}
 
 describe('the Shared Signals receiver', () => {
   let stub: Stub;
@@ -476,6 +486,78 @@ describe('the Shared Signals receiver', () => {
     await a.pollOnce();
     assert.deepEqual(endedA, ['L-mix-k2']);
     assert.ok(stub.acked.includes(jti));
+  });
+
+  it('partial removal: the sessions removed before a removal failed are reported at once, and the redelivery reports only the rest', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    let broken = false;
+    const index = hooked(new MemorySessionIndex(), { take: (id) => { if (broken && id === 'L-pr-2') throw new Error('database down'); } });
+    const calls: string[][] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, onEndSessions: (ids) => { calls.push([...ids]); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-pr-1', login('pr', 'IDP-pr-1'));
+    await r.track('L-pr-2', login('pr', 'IDP-pr-2'));
+    broken = true;
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:pr' });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(calls, [['L-pr-1']], 'the session already removed is reported');
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'and the SET is not acknowledged');
+    broken = false;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(calls, [['L-pr-1'], ['L-pr-2']], 'the redelivery reports only the rest');
+    assert.ok(stub.acked.includes(jti));
+  });
+
+  it('partial removal: a removal pass goes on past a session it cannot open, removes the rest, and fails once', async () => {
+    const warns: string[] = [];
+    const index = hooked(new MemorySessionIndex(), { take: (id) => { if (id === 'L-pk-1') throw new WsFedError('cache_key_unavailable', 'an index entry is sealed under a key this process does not hold'); } });
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, onEndSessions: (ids) => { ended.push(...ids); }, log: { info() {}, warn: (m: string) => { warns.push(m); }, error() {} } });
+    await r.start();
+    r.stop();
+    await r.track('L-pk-1', login('pk', 'IDP-pk-1'));
+    await r.track('L-pk-2', login('pk', 'IDP-pk-2'));
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:pk' });
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-pk-2'], 'the readable session removed in the same pass');
+    assert.equal(await r.isTracked('L-pk-2'), false);
+    assert.equal(await r.isTracked('L-pk-1'), true, 'the other one is still there');
+    assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs));
+    assert.equal(warns.filter((m) => /left for redelivery/.test(m)).length, 1, 'the pass failed once');
+    // Leave nothing queued for the tests after this one.
+    stub.queue.delete(jti);
+  });
+
+  it('a retry-listed event uses the earlier of its iat and its first failure: an iat late of the failure does not widen it', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    let broken = false;
+    const first = Math.floor(Date.now() / 1000) * 1000;
+    let t = first - 10_000;
+    const index = hooked(new MemorySessionIndex({ now: () => t }), { lookup: () => { if (broken) throw new Error('database down'); } });
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, retryWindowMs: 0, now: () => t, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-late-old', login('late', 'IDP-late-1'));
+    broken = true;
+    t = first;
+    // Its iat is 10 minutes after it first failed here.
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:late' }, {}, { iat: first / 1000 + 600 });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(jti in stub.errs);
+    assert.equal(r.retryListLength, 1);
+    // Between the failure (plus the 60 s tolerance) and the iat.
+    t = first + 300_000;
+    await r.track('L-late-new', login('late', 'IDP-late-2'));
+    broken = false;
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-late-old']);
+    assert.equal(await r.isTracked('L-late-new'), true, 'a session created between the failure and the iat survives');
+    assert.equal(r.retryListLength, 0);
   });
 
   it('a complex subject that names only a session ends the local sessions started from it', async () => {
