@@ -588,23 +588,33 @@ class IndexCore {
       const owners: Array<{ person?: string | undefined; email?: string | undefined }> = [];
       const unreadable: UnreadableRow[] = [];
       let missed = false;
+      const cannotRead = (row: SessionRow): void => {
+        missed = true;
+        unreadable.push({
+          slot: row.slot, version: row.version,
+          ...(row.marker === undefined ? {} : { marker: row.marker }),
+          ...(row.person === undefined ? {} : { personHash: row.person }),
+          ...(row.email === undefined ? {} : { emailHash: row.email }),
+        });
+      };
       for (const row of rows) {
         const e = this.#decode(row);
         if (e === 'miss') {
-          missed = true;
-          unreadable.push({
-            slot: row.slot, version: row.version,
-            ...(row.marker === undefined ? {} : { marker: row.marker }),
-            ...(row.person === undefined ? {} : { personHash: row.person }),
-            ...(row.email === undefined ? {} : { emailHash: row.email }),
-          });
+          cannotRead(row);
           continue;
         }
         if (e === 'bad') {
           quietly(this.#store.delete(row.slot, row.version));
           continue;
         }
-        if (value !== undefined && e[field] !== value) continue;
+        // The entry must carry what the row is filed under: its value, hashed, is the hash looked up.
+        // A row filed under one hash whose entry holds another value is no match. It is counted as a
+        // row this process cannot read (kept, and the event left for redelivery), not deleted: its
+        // clear column is what disagrees, and the entry itself authenticated.
+        if (this.#hash(field, e[field]) !== hash || (value !== undefined && e[field] !== value)) {
+          cannotRead(row);
+          continue;
+        }
         // createdAt in whole seconds, as an `iat` is: a session made later within the iat's own second
         // is not spared by the fraction.
         if (options.createdBy !== undefined && Math.floor(e.createdAt / 1000) * 1000 > options.createdBy) continue;
