@@ -174,7 +174,7 @@ export interface SignalsReceiverOptions {
   /**
    * How long a valid SET whose sessions could not be ended (the session index's store or key failed)
    * is left unacknowledged for the transmitter to deliver again, from its first failure, in
-   * milliseconds. Past it the SET is reported in `setErrs` and its events go on the retry list, which
+   * milliseconds; a SET whose `iat` is already older than this is past it at its first failure. Past it the SET is reported in `setErrs` and its events go on the retry list, which
    * is applied again at the start of every poll. Default 15 minutes.
    */
   retryWindowMs?: number;
@@ -754,8 +754,11 @@ export class SignalsReceiver {
     const failing = this.#failing.get(jti);
     const forgotten = this.#pastWindow.get(jti);
     const first = failing?.first ?? forgotten ?? this.#now();
-    // A SET forgotten from the first-failure map is past the window, whatever its age.
-    if (forgotten === undefined && this.#now() - first < this.#retryWindow) return;
+    // A SET forgotten from the first-failure map is past the window, whatever its age; so is one whose
+    // iat is older than the window, though this receiver has never seen it fail before.
+    const iat = remaining.find((item) => item.iat !== undefined)?.iat;
+    const old = iat !== undefined && this.#now() - iat * 1000 > this.#retryWindow;
+    if (forgotten === undefined && !old && this.#now() - first < this.#retryWindow) return;
     this.#failing.delete(jti);
     this.#pastWindow.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: REFUSED_FOR_RETRY };
@@ -779,11 +782,11 @@ export class SignalsReceiver {
    */
   async #applyRetryList(): Promise<void> {
     if (!this.#retry.length) return;
-    const started = Date.now();
+    const started = this.#now();
     const waiting = this.#retry.length;
     const budget = Math.min(waiting, RETRY_BUDGET_ENTRIES);
     let tried = 0;
-    while (tried < budget && Date.now() - started < RETRY_BUDGET_MS) {
+    while (tried < budget && this.#now() - started < RETRY_BUDGET_MS) {
       const item = this.#retry.shift()!;
       tried += 1;
       try {

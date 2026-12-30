@@ -692,6 +692,46 @@ describe('the Shared Signals receiver', () => {
     assert.equal(rows.size, 0, 'the row is gone');
   });
 
+  it('a SET whose iat is older than the window is refused and retry-listed at its first failure, then applied from the list', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    let broken = false;
+    const t = Date.now();
+    const index = hooked(new MemorySessionIndex({ now: () => t - 30 * 60_000 }), { lookup: () => { if (broken) throw new Error('database down'); } });
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, now: () => t, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-oldiat', login('oldiat', 'IDP-oldiat'));
+    broken = true;
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:oldiat' }, {}, { iat: Math.floor(t / 1000) - 20 * 60 });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(jti in stub.errs && !stub.acked.includes(jti), 'refused at once, with no window of its own');
+    assert.equal(r.retryListLength, 1);
+    broken = false;
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-oldiat'], 'applied from the retry list');
+    assert.equal(r.retryListLength, 0);
+  });
+
+  it('the retry pass\'s time budget runs on the injected clock', async () => {
+    const warns: string[] = [];
+    let t = Date.now();
+    let ticking = false;
+    let tried = 0;
+    const index = hooked(new MemorySessionIndex(), { lookup: () => { if (ticking) { tried += 1; t += 1000; } throw new Error('database down'); } });
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, retryWindowMs: 0, now: () => t, onEndSessions: () => {}, log: { info() {}, warn: (m: string) => { warns.push(m); }, error() {} } });
+    await r.start();
+    r.stop();
+    for (let i = 0; i < 10; i++) set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: `urn:uuid:clock-${i}` });
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 10);
+    ticking = true;
+    await r.pollOnce();
+    assert.equal(tried, 2, 'two seconds of the injected clock: two entries');
+    assert.equal(warns.filter((m) => /longer than one poll applies/.test(m)).length, 1);
+  });
+
   it('a complex subject that names only a session ends the local sessions started from it', async () => {
     const quiet = { info() {}, warn() {}, error() {} };
     const ended: string[] = [];
