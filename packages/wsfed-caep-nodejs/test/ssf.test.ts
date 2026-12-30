@@ -83,12 +83,12 @@ const login = (person: string, sessionIndex: string): WsFedLogin => ({
 });
 
 /** A MemorySessionIndex whose take() and lookup() run a hook first (to fail on demand). */
-function hooked(inner: MemorySessionIndex, hooks: { take?: (id: string) => void; lookup?: () => void }) {
+function hooked(inner: MemorySessionIndex, hooks: { take?: (id: string) => void; lookup?: (value: string) => void; byPerson?: (p: string) => void }) {
   return {
     add: (x: TrackedSession) => inner.add(x), remove: (id: string) => inner.remove(id), has: (id: string) => inner.has(id),
-    byPerson: (p: string) => inner.byPerson(p), byEmail: (e: string) => inner.byEmail(e), byIdpSession: (x: string) => inner.byIdpSession(x),
+    byPerson: (p: string) => { hooks.byPerson?.(p); return inner.byPerson(p); }, byEmail: (e: string) => inner.byEmail(e), byIdpSession: (x: string) => inner.byIdpSession(x),
     take: async (id: string) => { hooks.take?.(id); return inner.take(id); },
-    lookup: async (f: SessionField, v: string, o?: LookupOptions) => { hooks.lookup?.(); return inner.lookup(f, v, o); },
+    lookup: async (f: SessionField, v: string, o?: LookupOptions) => { hooks.lookup?.(v); return inner.lookup(f, v, o); },
   };
 }
 
@@ -558,6 +558,95 @@ describe('the Shared Signals receiver', () => {
     assert.deepEqual(ended, ['L-late-old']);
     assert.equal(await r.isTracked('L-late-new'), true, 'a session created between the failure and the iat survives');
     assert.equal(r.retryListLength, 0);
+  });
+
+  it('a SET forgotten from the first-failure map is past the window when it fails again, not given a new one', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const index = hooked(new MemorySessionIndex(), { lookup: () => { throw new Error('database down'); } });
+    const t = Date.now();
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, pendingSetsSize: 1, now: () => t, onEndSessions: () => {}, log: quiet });
+    await r.start();
+    r.stop();
+    const a = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:evict-a' });
+    await r.pollOnce();
+    const b = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:evict-b' });
+    // A is redelivered and still in its window; B fails and pushes A out of the map.
+    await r.pollOnce();
+    assert.ok(!(a in stub.errs) && !(b in stub.errs));
+    // A fails again: refused and retry-listed at once, though no time has passed.
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(a in stub.errs && !stub.acked.includes(a), 'A is past the window');
+    assert.ok(!(b in stub.errs), 'B is still in its window');
+    assert.equal(r.retryListLength, 1);
+    stub.queue.delete(b);
+  });
+
+  it('the retry list is applied within a budget of 100 entries a poll, from where the last poll stopped, logged once', async () => {
+    const warns: string[] = [];
+    let tried: string[] = [];
+    const index = hooked(new MemorySessionIndex(), { lookup: (v) => { tried.push(v); throw new Error('database down'); } });
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, retryWindowMs: 0, onEndSessions: () => {}, log: { info() {}, warn: (m: string) => { warns.push(m); }, error() {} } });
+    await r.start();
+    r.stop();
+    const names = Array.from({ length: 150 }, (_, i) => `urn:uuid:budget-${i}`);
+    for (const sub of names) set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub });
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 150);
+    tried = [];
+    await r.pollOnce();
+    assert.deepEqual(tried, names.slice(0, 100), 'one poll tries exactly the budget');
+    tried = [];
+    await r.pollOnce();
+    assert.deepEqual(tried, [...names.slice(100), ...names.slice(0, 50)], 'the next starts after them');
+    assert.equal(warns.filter((m) => /longer than one poll applies/.test(m)).length, 1);
+    assert.equal(r.retryListLength, 150);
+  });
+
+  it('a redelivery inside the window ends only the sessions created by its iat (or first failure) plus the tolerance', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    let broken = false;
+    const iat = Math.floor(Date.now() / 1000);
+    let t = iat * 1000;
+    const index = hooked(new MemorySessionIndex({ now: () => t }), { lookup: () => { if (broken) throw new Error('database down'); } });
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, now: () => t, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-win-old', login('win', 'IDP-win-1'));
+    broken = true;
+    const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:win' }, {}, { iat });
+    await r.pollOnce();
+    // Five minutes on, inside the window: a new sign-in, then the index recovers.
+    t += 300_000;
+    await r.track('L-win-new', login('win', 'IDP-win-2'));
+    broken = false;
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.ok(stub.acked.includes(jti));
+    assert.deepEqual(ended, ['L-win-old']);
+    assert.equal(await r.isTracked('L-win-new'), true, 'the later sign-in survives the redelivery');
+  });
+
+  it('a sign-out never fails on a key problem: a row under a key this process does not hold is deleted unread, with no subject call', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ik = randomBytes(32);
+    const k1 = randomBytes(32);
+    const store = new MemorySessionStore();
+    const looked: string[] = [];
+    const a = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', ik) }), onEndSessions: () => {}, log: quiet });
+    const b = new SignalsReceiver({ transmitter: stub.url, sessionIndex: hooked(new MemorySessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) }), { byPerson: (p) => { looked.push(p); } }), onEndSessions: () => {}, log: quiet });
+    await a.start();
+    a.stop();
+    await a.track('L-fk', login('fk', 'IDP-fk'));
+    await b.start();
+    try {
+      await b.untrack('L-fk');
+    } finally {
+      b.stop();
+    }
+    assert.equal(store.size, 0, 'the row is gone');
+    assert.deepEqual(looked, [], 'and no subject call was made for it');
   });
 
   it('a complex subject that names only a session ends the local sessions started from it', async () => {

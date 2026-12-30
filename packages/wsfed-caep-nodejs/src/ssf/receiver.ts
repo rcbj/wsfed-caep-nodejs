@@ -54,8 +54,11 @@ const POLL_METHOD = 'urn:ietf:rfc:8936';
 const MAX_HELD = 10_000;
 /** How many applied SET ids a receiver remembers, to apply a redelivered one once. */
 const MAX_APPLIED = 10_000;
-/** How many SETs left for redelivery a receiver remembers the first failure of. */
-const MAX_FAILING = 10_000;
+/** How many SETs left for redelivery a receiver remembers the first failure of, by default. */
+export const DEFAULT_PENDING_SETS_SIZE = 10_000;
+/** At most this many retry-list entries, or this long, per poll. */
+const RETRY_BUDGET_ENTRIES = 100;
+const RETRY_BUDGET_MS = 2000;
 /** How long a SET whose sessions could not be ended is left for redelivery: 15 minutes. */
 export const DEFAULT_RETRY_WINDOW_MS = 900_000;
 /** How many events past that window the receiver keeps, to apply again at every poll. */
@@ -65,6 +68,8 @@ export const DEFAULT_RETRY_CLOCK_SKEW_MS = 60_000;
 const LEFT_FOR_REDELIVERY = 'ssf: a SET was left for redelivery: the session index could not be read or changed';
 const REFUSED_FOR_RETRY = 'the session index could not be read or changed';
 const RETRY_LIST_FULL = 'ssf: the retry list is full; the oldest events on it are dropped, and the sessions they name are not ended';
+const RETRY_BUDGET_SPENT = 'ssf: the retry list is longer than one poll applies; the rest wait for the next polls';
+const UNTRACK_KEY = 'ssf: a sign-out could not reach the session index (its key is not to hand); the entry ends with its lifetime';
 const CALLBACK_FAILED = 'ssf: onEndSessions threw; the sessions were removed from the session index and the SET is acknowledged';
 
 /** The session index failed while acting on a valid SET: leave the SET for redelivery. */
@@ -176,6 +181,12 @@ export interface SignalsReceiverOptions {
   /** At most this many events on the retry list; when full the oldest is dropped (and logged). Default 10,000. */
   retryListSize?: number;
   /**
+   * At most this many SETs left for redelivery have their first failure remembered; when full the
+   * oldest is forgotten, and a forgotten SET that fails again is treated as past `retryWindowMs`
+   * (reported and retry-listed), never given a new window. Default 10,000.
+   */
+  pendingSetsSize?: number;
+  /**
    * An event applied again from the retry list ends only the sessions created at or before its SET's
    * `iat` plus this, in milliseconds. The transmitter's clock and this one can differ, and signing a
    * fresh sign-in out once more is the safer error than missing a revocation. Default 60 s; 0 is off.
@@ -212,10 +223,15 @@ interface StreamConfig {
 }
 
 export class SignalsReceiver {
-  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects' | 'retryWindowMs' | 'retryListSize' | 'retryClockSkewMs' | 'now'>> & SignalsReceiverOptions;
+  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects' | 'retryWindowMs' | 'retryListSize' | 'retryClockSkewMs' | 'pendingSetsSize' | 'now'>> & SignalsReceiverOptions;
   readonly #retryWindow: number;
   readonly #retryListSize: number;
   readonly #retrySkew: number;
+  readonly #pendingSize: number;
+  /** SETs forgotten from `#failing` while still in their window, with their first failure: past it now. */
+  readonly #pastWindow = new Map<string, number>();
+  /** A retry pass ran out of budget, and that has been logged; ends at a pass that reached every entry. */
+  #budgetSpent = false;
   readonly #now: () => number;
   /**
    * The SETs left for redelivery, by jti, oldest first: when each first failed, and which of its event
@@ -299,6 +315,7 @@ export class SignalsReceiver {
     this.#index = this.#o.sessionIndex;
     this.#retryWindow = count(options.retryWindowMs, DEFAULT_RETRY_WINDOW_MS, 'retryWindowMs', 0);
     this.#retryListSize = count(options.retryListSize, DEFAULT_RETRY_LIST_SIZE, 'retryListSize', 1);
+    this.#pendingSize = count(options.pendingSetsSize, DEFAULT_PENDING_SETS_SIZE, 'pendingSetsSize', 1);
     this.#retrySkew = count(options.retryClockSkewMs, DEFAULT_RETRY_CLOCK_SKEW_MS, 'retryClockSkewMs', 0);
     this.#now = options.now ?? Date.now;
     this.#addSubjects = options.addSubjects !== false;
@@ -339,9 +356,25 @@ export class SignalsReceiver {
     await this.#subjectCall(true, session);
   }
 
-  /** Forgets a local session, after a sign-out, and removes the subject when it was the last one. */
+  /**
+   * Forgets a local session, after a sign-out, and removes the subject when it was the last one. A
+   * sign-out never fails on a key problem: a row this process cannot open is deleted without opening
+   * it, and no Remove Subject is sent for it (the row named nobody this process could read). When even
+   * the row cannot be found (the index key is not to hand), that is logged and the entry ends with its
+   * lifetime.
+   */
   async untrack(localId: string): Promise<void> {
-    await this.#forget(localId);
+    try {
+      await this.#forget(localId);
+    } catch (err) {
+      if (!isKeyError(err)) throw err;
+      try {
+        await this.#index.remove(localId);
+      } catch (again) {
+        if (!isKeyError(again)) throw again;
+        this.#o.log.warn(UNTRACK_KEY);
+      }
+    }
   }
 
   /** Adds a handler for one event type (`EVENT.*`), or `*` for every event. */
@@ -603,7 +636,12 @@ export class SignalsReceiver {
       iat: typeof payload.iat === 'number' ? payload.iat : undefined,
       txn: typeof payload.txn === 'string' ? payload.txn : undefined,
     }));
-    const done = this.#failing.get(jti)?.done ?? new Set<string>();
+    const failing = this.#failing.get(jti);
+    const done = failing?.done ?? new Set<string>();
+    // A redelivery of a SET that already failed here is bounded like a re-apply from the retry list:
+    // only sessions created by the earlier of its iat and its first failure, plus the tolerance.
+    const first = failing?.first ?? this.#pastWindow.get(jti);
+    if (first !== undefined) for (const item of items) item.createdBy = this.#cutoff(item.iat, first);
     for (const item of items) {
       if (done.has(item.type)) continue;
       try {
@@ -690,9 +728,21 @@ export class SignalsReceiver {
       known.done = done;
       return;
     }
-    if (this.#failing.size >= MAX_FAILING) this.#failing.delete(this.#failing.keys().next().value!);
+    // Forgotten while in its window: it is past the window now, and was logged when it first failed.
+    if (this.#pastWindow.has(jti)) return;
+    if (this.#failing.size >= this.#pendingSize) {
+      const [oldest, record] = this.#failing.entries().next().value!;
+      this.#failing.delete(oldest);
+      if (this.#pastWindow.size >= this.#pendingSize) this.#pastWindow.delete(this.#pastWindow.keys().next().value!);
+      this.#pastWindow.set(oldest, record.first);
+    }
     this.#failing.set(jti, { first: this.#now(), done });
     this.#o.log.warn(LEFT_FOR_REDELIVERY);
+  }
+
+  /** The earliest of a SET's iat and its first failure here, plus the clock tolerance (milliseconds). */
+  #cutoff(iat: number | undefined, first: number): number {
+    return (iat === undefined ? first : Math.min(iat * 1000, first)) + this.#retrySkew;
   }
 
   /**
@@ -702,15 +752,17 @@ export class SignalsReceiver {
    */
   #leftForRedelivery(jti: string, remaining: RetryItem[]): void {
     const failing = this.#failing.get(jti);
-    const first = failing?.first ?? this.#now();
-    if (this.#now() - first < this.#retryWindow) return;
+    const forgotten = this.#pastWindow.get(jti);
+    const first = failing?.first ?? forgotten ?? this.#now();
+    // A SET forgotten from the first-failure map is past the window, whatever its age.
+    if (forgotten === undefined && this.#now() - first < this.#retryWindow) return;
     this.#failing.delete(jti);
+    this.#pastWindow.delete(jti);
     this.#errs[jti] = { err: 'invalid_request', description: REFUSED_FOR_RETRY };
     for (const listed of remaining) {
       // The earlier of the SET's iat and its first failure here: an iat that is skewed late, or missing,
       // cannot widen what a late re-apply ends.
-      const since = listed.iat === undefined ? first : Math.min(listed.iat * 1000, first);
-      const item = { ...listed, createdBy: since + this.#retrySkew };
+      const item = { ...listed, createdBy: this.#cutoff(listed.iat, first) };
       if (this.#retry.length >= this.#retryListSize) {
         this.#retry.shift();
         if (!this.#retryDropping) this.#o.log.error(RETRY_LIST_FULL);
@@ -720,18 +772,34 @@ export class SignalsReceiver {
     }
   }
 
-  /** Applies every event on the retry list again; one that succeeds leaves it. */
+  /**
+   * Applies the retry list again, within a budget per poll: at most 100 entries or 2 seconds, from the
+   * front. One that succeeds leaves the list; one that fails goes to the back, so the next poll starts
+   * with the entries this one did not reach. Running out of budget is logged once per run of polls.
+   */
   async #applyRetryList(): Promise<void> {
     if (!this.#retry.length) return;
-    for (const item of [...this.#retry]) {
+    const started = Date.now();
+    const waiting = this.#retry.length;
+    const budget = Math.min(waiting, RETRY_BUDGET_ENTRIES);
+    let tried = 0;
+    while (tried < budget && Date.now() - started < RETRY_BUDGET_MS) {
+      const item = this.#retry.shift()!;
+      tried += 1;
       try {
         await this.#apply(item);
       } catch (err) {
-        if (!(err instanceof Redeliver)) this.#o.log.error(`ssf: applying a listed event again failed: ${(err as Error).message}`);
+        if (!(err instanceof Redeliver)) this.#o.log.error('ssf: applying a listed event again failed');
+        this.#retry.push(item);
         continue;
       }
-      this.#retry = this.#retry.filter((i) => i !== item);
       if (!this.#retry.some((i) => i.jti === item.jti)) this.#markApplied(item.jti);
+    }
+    if (tried < waiting) {
+      if (!this.#budgetSpent) this.#o.log.warn(RETRY_BUDGET_SPENT);
+      this.#budgetSpent = true;
+    } else {
+      this.#budgetSpent = false;
     }
     if (this.#retry.length < this.#retryListSize) this.#retryDropping = false;
   }
@@ -877,6 +945,11 @@ export class SignalsReceiver {
     const r = await this.#call('POST', endpoint, { stream_id: this.#stream!.stream_id, ...(state ? { state } : {}) });
     if (r.status !== 200 && r.status !== 204) throw new WsFedError('ssf', `verification answered ${r.status}`);
   }
+}
+
+/** A failure of the session index's key provider, or a row under a key this process does not hold. */
+function isKeyError(err: unknown): boolean {
+  return err instanceof WsFedError && err.code === 'cache_key_unavailable';
 }
 
 /** A whole number option at least `min`, or the default. */

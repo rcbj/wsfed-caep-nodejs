@@ -443,8 +443,21 @@ class IndexCore {
     }));
   }
 
-  remove(localId: string): Maybe<void> {
-    return then(this.#store.delete(this.#slot(localId)), () => undefined);
+  /**
+   * Deletes the session's row WITHOUT opening it, so a sign-out never fails on a row under a key this
+   * process does not hold: by the version read, again if a write-back changed it, and after three
+   * changes unconditionally.
+   */
+  remove(localId: string, attempt = 0): Maybe<void> {
+    const slot = this.#slot(localId);
+    return then(this.#store.get(slot), (row): Maybe<void> => {
+      if (!row) return undefined;
+      return then(this.#store.delete(slot, row.version), (removed): Maybe<void> => {
+        if (removed) return undefined;
+        if (attempt < 3) return this.remove(localId, attempt + 1);
+        return then(this.#store.delete(slot), () => undefined);
+      });
+    });
   }
 
   /**
