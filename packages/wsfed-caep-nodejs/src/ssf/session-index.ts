@@ -47,6 +47,23 @@ export interface SessionIndex {
    * it the receiver uses the three lookups, and one unreadable row stops the whole lookup.
    */
   lookup?(field: SessionField, value: string, options?: LookupOptions): SessionLookup | Promise<SessionLookup>;
+  /**
+   * Optional: deletes rows this process cannot open, each only while it still carries the sign-in
+   * marker it was captured with (or, for a row written without one, the same version), by
+   * compare-and-delete. The receiver calls it for an event past its redelivery bound, with the rows it
+   * captured when the event first failed. Answers how many it deleted.
+   */
+  discardUnreadable?(rows: UnreadableRow[]): number | Promise<number>;
+}
+
+/**
+ * A row a lookup matched and could not open, as it can be known without opening it: its slot, its
+ * version, and the write-once marker of the sign-in that created it.
+ */
+export interface UnreadableRow {
+  slot: string;
+  version: number;
+  marker?: string | undefined;
 }
 
 /** What `SessionIndex.lookup` is asked. */
@@ -70,6 +87,8 @@ export interface SessionLookup {
    * session of that session's owner.
    */
   owners?: Array<{ person?: string | undefined; email?: string | undefined }> | undefined;
+  /** Optional: the matching rows this process could not open (`missed`), for `discardUnreadable`. */
+  unreadable?: UnreadableRow[] | undefined;
 }
 
 /** Which secondary index a lookup reads. */
@@ -80,7 +99,10 @@ export type SessionField = 'person' | 'email' | 'idpSession';
  * has a key provider, plain JSON otherwise. `slot` and the three index members are hashes, never the
  * raw values. `notAfter` (milliseconds) is the earliest of the entry's ends (assertion, absolute
  * lifetime, idle timeout as of its last write), plain and identifier-free, so a store's size bound can
- * evict ended rows first without opening any.
+ * evict ended rows first without opening any. `marker` is a random id written once, when a sign-in
+ * creates the row, and kept by every later write of it (an idle-time write-back, a re-seal under a new
+ * key), so a row this process cannot open can still be told from a newer sign-in in the same slot.
+ * A store keeps it as a plain column; a row written before it existed has none.
  */
 export interface SessionRow {
   slot: string;
@@ -90,6 +112,7 @@ export interface SessionRow {
   email?: string | undefined;
   idpSession?: string | undefined;
   notAfter?: number | undefined;
+  marker?: string | undefined;
 }
 
 /** A row as it is written; the store gives it its version. */
@@ -386,7 +409,7 @@ class IndexCore {
     return this.#hash('session', localId)!;
   }
 
-  #row(slot: string, e: Entry): SessionRowInput {
+  #row(slot: string, e: Entry, marker: string | undefined): SessionRowInput {
     const text = JSON.stringify(e);
     const ends = [
       e.expiresAt,
@@ -400,6 +423,7 @@ class IndexCore {
       email: this.#hash('email', e.email),
       idpSession: this.#hash('idpSession', e.idpSession),
       notAfter: ends.length ? Math.min(...ends) : undefined,
+      ...(marker === undefined ? {} : { marker }),
     };
   }
 
@@ -446,7 +470,7 @@ class IndexCore {
       expiresAt: session.expiresAt?.getTime(),
       createdAt: now,
       lastUsedAt: now,
-    }));
+    }, randomBytes(16).toString('base64url')));
   }
 
   /**
@@ -490,7 +514,8 @@ class IndexCore {
 
   /** Writes `lastUsedAt` back by compare-and-set against the version read; a lost race changes nothing. */
   #touch(row: SessionRow, e: Entry): Maybe<boolean> {
-    const next = this.#row(row.slot, e);
+    // The sign-in's marker is kept: this is the same sign-in, written again.
+    const next = this.#row(row.slot, e, row.marker);
     if (this.#store.compareAndSet) return this.#store.compareAndSet(row.slot, row.version, next);
     return then(this.#store.get(row.slot), (again) => {
       if (!again || again.version !== row.version) return false;
@@ -538,11 +563,13 @@ class IndexCore {
     return then(this.#store.find(field, hash), (rows) => {
       const ids: string[] = [];
       const owners: Array<{ person?: string | undefined; email?: string | undefined }> = [];
+      const unreadable: UnreadableRow[] = [];
       let missed = false;
       for (const row of rows) {
         const e = this.#decode(row);
         if (e === 'miss') {
           missed = true;
+          unreadable.push({ slot: row.slot, version: row.version, ...(row.marker === undefined ? {} : { marker: row.marker }) });
           continue;
         }
         if (e === 'bad') {
@@ -556,8 +583,32 @@ class IndexCore {
         ids.push(e.localId);
         if (e.person !== undefined || e.email !== undefined) owners.push({ person: e.person, email: e.email });
       }
-      return { ids, missed, owners };
+      return { ids, missed, owners, unreadable };
     });
+  }
+
+  /**
+   * Deletes each captured row while it still carries the captured marker (a row with none: the
+   * captured version), by compare-and-delete: a row that changed between the read and the delete is
+   * read again and checked again, never deleted blindly. A newer sign-in in the slot is kept.
+   */
+  discardUnreadable(rows: UnreadableRow[]): Maybe<number> {
+    let deleted = 0;
+    const one = (c: UnreadableRow, attempt: number): Maybe<void> => then(this.#store.get(c.slot), (row): Maybe<void> => {
+      if (!row) return undefined;
+      const same = c.marker !== undefined ? row.marker === c.marker : row.marker === undefined && row.version === c.version;
+      if (!same) return undefined;
+      return then(this.#store.delete(c.slot, row.version), (removed): Maybe<void> => {
+        if (removed) {
+          deleted += 1;
+          return undefined;
+        }
+        return attempt < 3 ? one(c, attempt + 1) : undefined;
+      });
+    });
+    let chain: Maybe<void> = undefined;
+    for (const c of rows) chain = then(chain, () => one(c, 0));
+    return then(chain, () => deleted);
   }
 
   /** `lookup`, throwing `cache_key_unavailable` when a row did not open. */
@@ -618,6 +669,10 @@ export class StoredSessionIndex implements SessionIndex {
   async lookup(field: SessionField, value: string, options?: LookupOptions): Promise<SessionLookup> {
     return this.#core.lookup(field, field === 'email' ? value.toLowerCase() : value, options);
   }
+
+  async discardUnreadable(rows: UnreadableRow[]): Promise<number> {
+    return this.#core.discardUnreadable(rows);
+  }
 }
 
 /**
@@ -674,6 +729,10 @@ export class MemorySessionIndex implements SessionIndex {
 
   lookup(field: SessionField, value: string, options?: LookupOptions): SessionLookup {
     return this.#core.lookup(field, field === 'email' ? value.toLowerCase() : value, options) as SessionLookup;
+  }
+
+  discardUnreadable(rows: UnreadableRow[]): number {
+    return this.#core.discardUnreadable(rows) as number;
   }
 }
 
