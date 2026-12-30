@@ -102,7 +102,7 @@ When the application runs a `SignalsReceiver`, these events end the matching ses
 |---|---|
 | CAEP `session-revoked` | those started from the IdP session it names; every session of the person when it names none |
 | Every other event below, even with a complex subject that also names a session | every session of the person |
-| Any of them with a complex subject that names only a session | those started from that IdP session |
+| Any of them with a complex subject that names only a session | every session of the person who owns that IdP session (as the index recorded them at sign-in); only the sessions started from it when the index knows no owner, or is an index of your own without `lookup()` |
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | every session of the person |
 | Opt-in (`MORE_ENDING_EVENTS`): CAEP `credential-change`, `token-claims-change` | every session of the person |
 | Opt-in (`MORE_ENDING_EVENTS`): RISC `identifier-changed` (also add it to `eventsRequested`) | every session found by the old identifier |

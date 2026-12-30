@@ -64,6 +64,12 @@ export interface SessionLookup {
   ids: string[];
   /** A matching row is under a key this process does not hold (it is kept). */
   missed: boolean;
+  /**
+   * Optional: who owns the matching sessions, as each entry recorded them (the person's subject, else
+   * their email). The receiver reads it to turn an account event that names only a session into every
+   * session of that session's owner.
+   */
+  owners?: Array<{ person?: string | undefined; email?: string | undefined }> | undefined;
 }
 
 /** Which secondary index a lookup reads. */
@@ -531,6 +537,7 @@ class IndexCore {
     const hash = this.#hash(field, value)!;
     return then(this.#store.find(field, hash), (rows) => {
       const ids: string[] = [];
+      const owners: Array<{ person?: string | undefined; email?: string | undefined }> = [];
       let missed = false;
       for (const row of rows) {
         const e = this.#decode(row);
@@ -547,8 +554,9 @@ class IndexCore {
         // is not spared by the fraction.
         if (options.createdBy !== undefined && Math.floor(e.createdAt / 1000) * 1000 > options.createdBy) continue;
         ids.push(e.localId);
+        if (e.person !== undefined || e.email !== undefined) owners.push({ person: e.person, email: e.email });
       }
-      return { ids, missed };
+      return { ids, missed, owners };
     });
   }
 

@@ -816,15 +816,35 @@ export class SignalsReceiver {
    * The local sessions an event names. A CAEP session-revoked with an IdP session names only the local
    * sessions started from it. Every other event names every local session of the person (by subject,
    * then email), whatever session a complex subject also names: an account event is about the account.
-   * A complex subject that names only a session names the local sessions started from it.
+   * An account event whose subject names only a session is about the person who owns that session:
+   * it names every local session of each owner the index knows, and only the session's own local
+   * sessions when it knows none (or the index has no `lookup`, which answers owners).
    */
   async #sessionsFor(type: string, subject: SubjectRef, createdBy?: number): Promise<SessionLookup> {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return { ids: [], missed: false };
     if (type === EVENT.sessionRevoked && subject.idpSession) return this.#lookup('idpSession', subject.idpSession, createdBy);
     if (subject.person) return this.#lookup('person', subject.person, createdBy);
     if (subject.email) return this.#lookup('email', subject.email, createdBy);
-    if (subject.idpSession) return this.#lookup('idpSession', subject.idpSession, createdBy);
+    if (subject.idpSession) return this.#ownersOf(subject.idpSession, createdBy);
     return { ids: [], missed: false };
+  }
+
+  /** Every local session of the people who own this IdP session's local sessions; just those when none is known. */
+  async #ownersOf(idpSession: string, createdBy?: number): Promise<SessionLookup> {
+    const named = await this.#lookup('idpSession', idpSession, createdBy);
+    const ids = new Set(named.ids);
+    let missed = named.missed;
+    const seen = new Set<string>();
+    for (const owner of named.owners ?? []) {
+      const [field, value]: [SessionField, string] | [undefined, undefined] = owner.person !== undefined
+        ? ['person', owner.person] : owner.email !== undefined ? ['email', owner.email] : [undefined, undefined];
+      if (!field || seen.has(`${field}\u0000${value}`)) continue;
+      seen.add(`${field}\u0000${value}`);
+      const all = await this.#lookup(field, value, createdBy);
+      for (const id of all.ids) ids.add(id);
+      missed ||= all.missed;
+    }
+    return { ids: [...ids], missed };
   }
 
   /**

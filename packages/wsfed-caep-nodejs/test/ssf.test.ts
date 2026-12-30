@@ -732,7 +732,7 @@ describe('the Shared Signals receiver', () => {
     assert.equal(warns.filter((m) => /longer than one poll applies/.test(m)).length, 1);
   });
 
-  it('a complex subject that names only a session ends the local sessions started from it', async () => {
+  it('an account event whose subject names only a session ends every session of that session\'s owner', async () => {
     const quiet = { info() {}, warn() {}, error() {} };
     const ended: string[] = [];
     const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
@@ -740,11 +740,45 @@ describe('the Shared Signals receiver', () => {
     r.stop();
     await r.track('L-so-1', login('so', 'IDP-so-1'));
     await r.track('L-so-2', login('so', 'IDP-so-2'));
+    await r.track('L-so-other', login('so-other', 'IDP-so-other'));
     set(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-so-1' } });
     await r.pollOnce();
     await r.pollOnce();
-    assert.deepEqual(ended, ['L-so-1']);
-    assert.equal(await r.isTracked('L-so-2'), true);
+    assert.deepEqual(ended.sort(), ['L-so-1', 'L-so-2']);
+    assert.equal(await r.isTracked('L-so-2'), false);
+    assert.equal(await r.isTracked('L-so-other'), true, 'another person is untouched');
+  });
+
+  it('an account event naming only a session with no known owner ends only that session', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    // A sign-in that carried neither the person's subject nor an email address.
+    const anonymous = (sessionIndex: string): WsFedLogin => ({ ...login('x', sessionIndex), nameId: 'opaque-name', attributes: {} });
+    await r.track('L-anon-1', anonymous('IDP-anon-1'));
+    await r.track('L-anon-2', anonymous('IDP-anon-2'));
+    set(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-anon-1' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-anon-1']);
+    assert.equal(await r.isTracked('L-anon-2'), true);
+  });
+
+  it('CAEP session-revoked naming only a session ends only that session', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-sr-1', login('sr', 'IDP-sr-1'));
+    await r.track('L-sr-2', login('sr', 'IDP-sr-2'));
+    set(stub, EVENT.sessionRevoked, { format: 'complex', session: { format: 'opaque', id: 'IDP-sr-1' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-sr-1']);
+    assert.equal(await r.isTracked('L-sr-2'), true);
   });
 
   it('a throwing onEndSessions: the index rows are removed first, the SET is acknowledged, and one line is logged', async () => {
