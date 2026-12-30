@@ -1,6 +1,6 @@
 {
   "name": "wsfed-caep-nodejs",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Server-side WS-Federation relying party for Node.js: the passive requestor profile (wsignin1.0, wsignout1.0, wsignoutcleanup1.0) with SAML 2.0 assertions validated strictly, and a CAEP and RISC (Shared Signals) receiver that ends sessions. TypeScript, usable from JavaScript.",
   "homepage": "https://rcbj.github.io/wsfed-caep-nodejs/",
   "repository": {

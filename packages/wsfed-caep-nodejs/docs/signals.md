@@ -28,7 +28,7 @@ await signals.start();
 - **Handlers run after the SET is verified**: signature, `iss`, `aud`, `typ`, `jti`. A handler never sees a forged or misaddressed event.
 - **A handler may be async.** The receiver awaits it before handling the next event, and acknowledges the SET only after every handler has run.
 - **A handler that throws is logged, and the SET is still acknowledged.** The SET was valid; the failure is the application's. So make a handler that must not lose an event durable itself (write it to a queue or table first).
-- **Ending sessions is not a handler's job.** For the types in `endOn`, the receiver calls `onEndSessions(localIds, event)` first, then the handlers, with `event.ended` true. A handler reads `event.sessions` to learn which local sessions the event named.
+- **Ending sessions is not a handler's job.** For the types in `endOn`, the receiver removes the sessions from its index, calls `onEndSessions(localIds, event)`, then the handlers, with `event.ended` true (false when `onEndSessions` threw; the SET is still acknowledged). A handler reads `event.sessions` to learn which local sessions the event named.
 
 ### What a handler receives
 
@@ -70,6 +70,7 @@ new SignalsReceiver({
 
 - **`eventsRequested` is what the stream asks for when it is created.** The transmitter delivers what it supports of that (`receiver.stream.events_delivered`). An existing stream keeps what it asked for originally. To change it, delete the stream at the transmitter and let `start()` create a new one.
 - **`endOn` only decides which events end sessions.** Every delivered event reaches its handlers either way.
+- **`MORE_ENDING_EVENTS`** (opt-in) is `credential-change`, `token-claims-change` and `identifier-changed`: `endOn: [...DEFAULT_ENDING_EVENTS, ...MORE_ENDING_EVENTS]` ends the person's sessions on those too. `identifier-changed` must also be in `eventsRequested`.
 - **To end sessions only on some events of a type**, leave that type out of `endOn` and decide in a handler. For example, end the person's sessions on a `risk-level-change` only when its level is HIGH; see that event's section.
 
 ### Members every CAEP event may carry

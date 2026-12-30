@@ -40,9 +40,16 @@ export { DECRYPTION_FAILED } from './encryption.ts';
 export type { DecryptOptions } from './encryption.ts';
 export { encryptionMethods } from './metadata.ts';
 export type { KeyPair, KeyPairOptions } from './x509.ts';
-export { SignalsReceiver } from './ssf/receiver.ts';
+export { SignalsReceiver, DEFAULT_RETRY_WINDOW_MS, DEFAULT_RETRY_LIST_SIZE, DEFAULT_RETRY_CLOCK_SKEW_MS, DEFAULT_FAILURE_TRACK_SIZE } from './ssf/receiver.ts';
 export type { SignalEvent, SignalsReceiverOptions, SubjectsHealth } from './ssf/receiver.ts';
-export { MemorySessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE } from './ssf/session-index.ts';
-export type { SessionIndex, TrackedSession } from './ssf/session-index.ts';
-export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
+export {
+  MemorySessionIndex, MemorySessionStore, StoredSessionIndex, trackedFrom, DEFAULT_SUBJECT_ATTRIBUTE,
+  DEFAULT_IDLE_TIMEOUT, DEFAULT_ABSOLUTE_LIFETIME,
+} from './ssf/session-index.ts';
+export type {
+  MemorySessionStoreOptions, SessionField, SessionIndex, SessionIndexOptions, SessionLookup, LookupOptions, WhenFull, SessionRow, SessionRowInput, SessionStore, TrackedSession,
+} from './ssf/session-index.ts';
+export { RandomCacheKeyProvider, StaticCacheKeyProvider } from './cache-crypto.ts';
+export type { CacheKey, CacheKeyProvider } from './cache-crypto.ts';
+export { EVENT, CAEP_EVENTS, RISC_EVENTS, DEFAULT_EVENTS_REQUESTED, DEFAULT_ENDING_EVENTS, MORE_ENDING_EVENTS, subjectOf } from './ssf/events.ts';
 export type { SubjectRef } from './ssf/events.ts';

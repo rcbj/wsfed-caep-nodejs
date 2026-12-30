@@ -30,6 +30,7 @@ import { WsFedError } from './errors.ts';
 import { send, type BackChannelOptions } from './http.ts';
 import { readIdpMetadata, writeRpMetadata, type IdpMetadata } from './metadata.ts';
 import { ask, buildPep, deny, unavailable, type AccessRequest, type Decision, type PolicyPep } from './pep.ts';
+import { slotKey, type CacheKeyProvider } from './cache-crypto.ts';
 import { MemoryReplayCache, type ReplayCache } from './replay.ts';
 import type { SignalsReceiver } from './ssf/receiver.ts';
 import { validateToken, type WsFedLogin } from './token.ts';
@@ -37,8 +38,21 @@ import { NS, SAML2_TOKEN_TYPE } from './xml.ts';
 
 /** Options that are code rather than configuration. */
 export interface RelyingPartyOptions {
-  /** Where accepted assertion IDs are remembered. Default: this process's memory. */
+  /**
+   * Where accepted assertion IDs are remembered. Default: this process's memory. The cache is given
+   * a hash of the identity provider and assertion id, never the id itself: HMAC-SHA-256 under
+   * `cacheKeyProvider`'s index key, or SHA-256 without one.
+   */
   replayCache?: ReplayCache;
+  /** Opt-in: the keys a shared `replayCache`'s ids are hashed with (every process the same). Default none. */
+  cacheKeyProvider?: CacheKeyProvider;
+  /**
+   * For a rolling upgrade of an application `replayCache` shared with processes of an earlier version,
+   * which record the raw id: the id is checked and recorded under its hash AND under the raw id, so a
+   * replay is caught in either direction. Default true. Set false once every process is upgraded, so
+   * the cache holds hashes only. The default in-memory cache is never shared and ignores it.
+   */
+  legacyReplayKeys?: boolean;
 }
 
 /** Per sign-in choices. */
@@ -94,7 +108,19 @@ export class RelyingParty {
   constructor(config: ResolvedConfig, idp: IdpMetadata | undefined, options: RelyingPartyOptions = {}) {
     this.config = config;
     this.#idp = idp;
-    this.#replayCache = options.replayCache ?? new MemoryReplayCache();
+    const cache = options.replayCache ?? new MemoryReplayCache();
+    const key = options.cacheKeyProvider;
+    const legacy = options.replayCache !== undefined && options.legacyReplayKeys !== false;
+    this.#replayCache = {
+      checkAndRecord: async (id, expiresAt) => {
+        // The hash first: an unavailable key provider refuses before the raw id is recorded.
+        const hashed = slotKey(key, id);
+        const seen = await cache.checkAndRecord(hashed, expiresAt);
+        if (!legacy) return seen;
+        const seenRaw = await cache.checkAndRecord(id, expiresAt);
+        return seen || seenRaw;
+      },
+    };
   }
 
   /** Builds a relying party from a configuration object and loads the identity provider's metadata. */

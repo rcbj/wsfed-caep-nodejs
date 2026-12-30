@@ -65,6 +65,16 @@ export const DEFAULT_ENDING_EVENTS: readonly string[] = [
   EVENT.sessionRevoked, EVENT.accountDisabled, EVENT.accountPurged, EVENT.credentialCompromise, EVENT.sessionsRevoked,
 ];
 
+/**
+ * Opt-in: three more events that can end sessions. The person's credential or claims changed (the
+ * next request signs in again and reads them afresh), or an identifier did. Add them with
+ * `endOn: [...DEFAULT_ENDING_EVENTS, ...MORE_ENDING_EVENTS]`. `identifier-changed` must also be in
+ * `eventsRequested` to be delivered.
+ */
+export const MORE_ENDING_EVENTS: readonly string[] = [
+  EVENT.credentialChange, EVENT.tokenClaimsChange, EVENT.identifierChanged,
+];
+
 /** Who and what an event's subject names, in the terms the session index is searched by. */
 export interface SubjectRef {
   /** The person: an `iss_sub`'s `sub` (when its `iss` is the transmitter's issuer). */

@@ -1,6 +1,7 @@
 // Tests for scripts/version.mjs: the version a build gets, from what is already published.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { nextVersion } from './version.mjs';
@@ -36,10 +37,11 @@ describe('version numbering', () => {
   });
 
   it('the command line reads VERSION and the published list', () => {
-    assert.equal(run([], ['0.1.0', '0.1.1']), '0.1.2');
-    assert.equal(run(['--channel', 'next'], ['0.1.0']), '0.1.1-next.0');
-    const record = JSON.parse(run(['--json', '--channel', 'next'], ['0.1.1-next.0']));
-    assert.equal(record.version, '0.1.0-next.0');
+    const b = readFileSync(new URL('../VERSION', import.meta.url), 'utf8').trim();
+    assert.equal(run([], [`${b}.0`, `${b}.1`]), `${b}.2`);
+    assert.equal(run(['--channel', 'next'], [`${b}.0`]), `${b}.1-next.0`);
+    const record = JSON.parse(run(['--json', '--channel', 'next'], [`${b}.1-next.0`]));
+    assert.equal(record.version, `${b}.0-next.0`);
     assert.equal(record.channel, 'next');
   });
 });
