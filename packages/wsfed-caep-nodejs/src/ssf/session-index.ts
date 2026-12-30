@@ -57,7 +57,8 @@ export interface SessionIndex {
   /**
    * Optional: like `lookup`, by the hash a row carries in its clear `person` or `email` column (an
    * `UnreadableRow`'s `personHash` or `emailHash`), so the owner of a row this process cannot open can
-   * still be followed to their other sessions.
+   * still be followed to their other sessions. A row whose entry contradicts its column carries no
+   * `personHash` or `emailHash`, so it is never followed.
    */
   lookupHashed?(field: 'person' | 'email', hash: string, options?: LookupOptions): SessionLookup | Promise<SessionLookup>;
   /** Optional: the index's absolute lifetime in milliseconds (0 is off); the receiver's retry deadline reads it. */
@@ -72,7 +73,11 @@ export interface UnreadableRow {
   slot: string;
   version: number;
   marker?: string | undefined;
-  /** The row's clear `person` and `email` columns: hashes, never the values. */
+  /**
+   * The row's clear `person` and `email` columns: hashes, never the values. Only for a row that could
+   * not be opened; a row that opened and whose entry contradicts the column it was found by carries
+   * neither, since those columns are not to be trusted.
+   */
   personHash?: string | undefined;
   emailHash?: string | undefined;
 }
