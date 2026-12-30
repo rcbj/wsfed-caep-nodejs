@@ -68,6 +68,9 @@ export const DEFAULT_RETRY_CLOCK_SKEW_MS = 60_000;
 const LEFT_FOR_REDELIVERY = 'ssf: a SET was left for redelivery: the session index could not be read or changed';
 const REFUSED_FOR_RETRY = 'the session index could not be read or changed';
 const RETRY_LIST_FULL = 'ssf: the retry list is full; the oldest events on it are dropped, and the sessions they name are not ended';
+const RETRY_DEADLINE = 'ssf: events past their retry deadline were dropped from the retry list; the sessions they name are not ended';
+/** When the index's absolute lifetime is off, or unknown, a retry deadline counts 30 days instead. */
+const RETRY_DEADLINE_LIFETIME_MS = 30 * 24 * 3600_000;
 const RETRY_BUDGET_SPENT = 'ssf: the retry list is longer than one poll applies; the rest wait for the next polls';
 const UNTRACK_KEY = 'ssf: a sign-out could not reach the session index (its key is not to hand); the entry ends with its lifetime';
 const CALLBACK_FAILED = 'ssf: onEndSessions threw; the sessions were removed from the session index and the SET is acknowledged';
@@ -108,6 +111,12 @@ interface RetryItem {
    * failed. A re-apply deletes only these, and only while each still carries the same sign-in marker.
    */
   captured?: Capture | undefined;
+  /**
+   * Set when the event goes on the retry list: past this time (milliseconds) it is dropped, unapplied.
+   * The SET's first failure here, plus `retryWindowMs`, plus the index's absolute lifetime (30 days
+   * when it is off or unknown), plus 60 seconds.
+   */
+  deadline?: number | undefined;
 }
 
 /**
@@ -813,7 +822,9 @@ export class SignalsReceiver {
       // rows of this failure, which is the first it knows of. An event not yet looked up has listed
       // nothing: its capture is missing.
       const captured = failing?.captured.get(listed.type) ?? (listed.type === failedType ? unreadable : 'missing');
-      const item = { ...listed, createdBy: this.#cutoff(listed.iat, first), captured };
+      const life = this.#index.absoluteLifetime;
+      const deadline = first + this.#retryWindow + (life && life > 0 ? life : RETRY_DEADLINE_LIFETIME_MS) + 60_000;
+      const item = { ...listed, createdBy: this.#cutoff(listed.iat, first), captured, deadline };
       if (this.#retry.length >= this.#retryListSize) {
         this.#retry.shift();
         if (!this.#retryDropping) this.#o.log.error(RETRY_LIST_FULL);
@@ -830,6 +841,15 @@ export class SignalsReceiver {
    */
   async #applyRetryList(): Promise<void> {
     if (!this.#retry.length) return;
+    // An event past its deadline is dropped before anything is applied: every session it could name
+    // has ended by then. One line per pass that drops any.
+    const now = this.#now();
+    const live = this.#retry.filter((item) => item.deadline === undefined || item.deadline >= now);
+    if (live.length < this.#retry.length) {
+      this.#retry = live;
+      this.#o.log.warn(RETRY_DEADLINE);
+      if (!live.length) return;
+    }
     const started = this.#now();
     const waiting = this.#retry.length;
     const budget = Math.min(waiting, RETRY_BUDGET_ENTRIES);
@@ -893,6 +913,20 @@ export class SignalsReceiver {
       for (const id of all.ids) ids.add(id);
       missed ||= all.missed;
       for (const row of all.unreadable ?? []) if (!unreadable.some((r) => r.slot === row.slot)) unreadable.push(row);
+    }
+    // A session row this process cannot open still names its owner by the clear hash of their subject
+    // (else their email): followed without opening it, to the owner's other sessions.
+    if (this.#index.lookupHashed) {
+      for (const row of named.unreadable ?? []) {
+        const [field, hash]: ['person' | 'email', string] | [undefined, undefined] = row.personHash !== undefined
+          ? ['person', row.personHash] : row.emailHash !== undefined ? ['email', row.emailHash] : [undefined, undefined];
+        if (!field || seen.has(`#${field}\u0000${hash}`)) continue;
+        seen.add(`#${field}\u0000${hash}`);
+        const all = await this.#index.lookupHashed(field, hash, createdBy === undefined ? undefined : { createdBy });
+        for (const id of all.ids) ids.add(id);
+        missed ||= all.missed;
+        for (const r of all.unreadable ?? []) if (!unreadable.some((u) => u.slot === r.slot)) unreadable.push(r);
+      }
     }
     return { ids: [...ids], missed, unreadable };
   }

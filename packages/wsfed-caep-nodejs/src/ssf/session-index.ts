@@ -54,6 +54,14 @@ export interface SessionIndex {
    * captured when the event first failed. Answers how many it deleted.
    */
   discardUnreadable?(rows: UnreadableRow[]): number | Promise<number>;
+  /**
+   * Optional: like `lookup`, by the hash a row carries in its clear `person` or `email` column (an
+   * `UnreadableRow`'s `personHash` or `emailHash`), so the owner of a row this process cannot open can
+   * still be followed to their other sessions.
+   */
+  lookupHashed?(field: 'person' | 'email', hash: string, options?: LookupOptions): SessionLookup | Promise<SessionLookup>;
+  /** Optional: the index's absolute lifetime in milliseconds (0 is off); the receiver's retry deadline reads it. */
+  readonly absoluteLifetime?: number | undefined;
 }
 
 /**
@@ -64,6 +72,9 @@ export interface UnreadableRow {
   slot: string;
   version: number;
   marker?: string | undefined;
+  /** The row's clear `person` and `email` columns: hashes, never the values. */
+  personHash?: string | undefined;
+  emailHash?: string | undefined;
 }
 
 /** What `SessionIndex.lookup` is asked. */
@@ -559,7 +570,19 @@ class IndexCore {
    * fails throws `cache_key_unavailable`.
    */
   lookup(field: SessionField, value: string, options: LookupOptions = {}): Maybe<SessionLookup> {
-    const hash = this.#hash(field, value)!;
+    return this.#lookupBy(field, this.#hash(field, value)!, value, options);
+  }
+
+  /** `lookup` by a row's clear hash column; the value itself is not known, so only the hash is matched. */
+  lookupHashed(field: 'person' | 'email', hash: string, options: LookupOptions = {}): Maybe<SessionLookup> {
+    return this.#lookupBy(field, hash, undefined, options);
+  }
+
+  get absoluteLifetime(): number {
+    return this.#absolute;
+  }
+
+  #lookupBy(field: SessionField, hash: string, value: string | undefined, options: LookupOptions): Maybe<SessionLookup> {
     return then(this.#store.find(field, hash), (rows) => {
       const ids: string[] = [];
       const owners: Array<{ person?: string | undefined; email?: string | undefined }> = [];
@@ -569,14 +592,19 @@ class IndexCore {
         const e = this.#decode(row);
         if (e === 'miss') {
           missed = true;
-          unreadable.push({ slot: row.slot, version: row.version, ...(row.marker === undefined ? {} : { marker: row.marker }) });
+          unreadable.push({
+            slot: row.slot, version: row.version,
+            ...(row.marker === undefined ? {} : { marker: row.marker }),
+            ...(row.person === undefined ? {} : { personHash: row.person }),
+            ...(row.email === undefined ? {} : { emailHash: row.email }),
+          });
           continue;
         }
         if (e === 'bad') {
           quietly(this.#store.delete(row.slot, row.version));
           continue;
         }
-        if (e[field] !== value) continue;
+        if (value !== undefined && e[field] !== value) continue;
         // createdAt in whole seconds, as an `iat` is: a session made later within the iat's own second
         // is not spared by the fraction.
         if (options.createdBy !== undefined && Math.floor(e.createdAt / 1000) * 1000 > options.createdBy) continue;
@@ -594,6 +622,7 @@ class IndexCore {
    */
   discardUnreadable(rows: UnreadableRow[]): Maybe<number> {
     let deleted = 0;
+    let stuck = 0;
     const one = (c: UnreadableRow, attempt: number): Maybe<void> => then(this.#store.get(c.slot), (row): Maybe<void> => {
       if (!row) return undefined;
       const same = c.marker !== undefined ? row.marker === c.marker : row.marker === undefined && row.version === c.version;
@@ -603,12 +632,19 @@ class IndexCore {
           deleted += 1;
           return undefined;
         }
-        return attempt < 3 ? one(c, attempt + 1) : undefined;
+        if (attempt < 3) return one(c, attempt + 1);
+        // Changed under every attempt, and still the same sign-in: not handled. The others are still
+        // tried, and the call then fails, so the event stays pending.
+        stuck += 1;
+        return undefined;
       });
     });
     let chain: Maybe<void> = undefined;
     for (const c of rows) chain = then(chain, () => one(c, 0));
-    return then(chain, () => deleted);
+    return then(chain, () => {
+      if (stuck) throw new Error('a session index row kept changing while it was deleted; try again');
+      return deleted;
+    });
   }
 
   /** `lookup`, throwing `cache_key_unavailable` when a row did not open. */
@@ -673,6 +709,14 @@ export class StoredSessionIndex implements SessionIndex {
   async discardUnreadable(rows: UnreadableRow[]): Promise<number> {
     return this.#core.discardUnreadable(rows);
   }
+
+  async lookupHashed(field: 'person' | 'email', hash: string, options?: LookupOptions): Promise<SessionLookup> {
+    return this.#core.lookupHashed(field, hash, options);
+  }
+
+  get absoluteLifetime(): number {
+    return this.#core.absoluteLifetime;
+  }
 }
 
 /**
@@ -733,6 +777,14 @@ export class MemorySessionIndex implements SessionIndex {
 
   discardUnreadable(rows: UnreadableRow[]): number {
     return this.#core.discardUnreadable(rows) as number;
+  }
+
+  lookupHashed(field: 'person' | 'email', hash: string, options?: LookupOptions): SessionLookup {
+    return this.#core.lookupHashed(field, hash, options) as SessionLookup;
+  }
+
+  get absoluteLifetime(): number {
+    return this.#core.absoluteLifetime;
   }
 }
 

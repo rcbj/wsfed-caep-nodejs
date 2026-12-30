@@ -91,6 +91,7 @@ function hooked(inner: MemorySessionIndex, hooks: { take?: (id: string) => void;
     take: async (id: string) => { hooks.take?.(id); return inner.take(id); },
     lookup: async (f: SessionField, v: string, o?: LookupOptions) => { hooks.lookup?.(v); return inner.lookup(f, v, o); },
     discardUnreadable: (rows: UnreadableRow[]) => inner.discardUnreadable(rows),
+    absoluteLifetime: inner.absoluteLifetime,
   };
 }
 
@@ -883,6 +884,58 @@ describe('the Shared Signals receiver', () => {
       assert.equal(reader.retryListLength, 0);
     });
 
+    it('a captured row that changes under every compare-and-delete is not counted as handled: the event stays pending', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      // Every versioned delete of the slot loses to a write of the same sign-in (its marker kept).
+      class BusyStore extends MemorySessionStore {
+        busySlot: string | undefined;
+
+        override delete(slot: string, expectedVersion?: number): boolean {
+          if (expectedVersion !== undefined && slot === this.busySlot) {
+            const row = super.get(slot);
+            if (row) super.compareAndSet(slot, row.version, { ...row });
+          }
+          return super.delete(slot, expectedVersion);
+        }
+      }
+      const store = new BusyStore();
+      const { writer, reader, slotOf } = setup(store, clock);
+      await reader.start();
+      reader.stop();
+      writer.add({ ...who('ubusy'), localId: 'L-ubusy' });
+      const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ubusy' });
+      await reader.pollOnce();
+      clock.r += 16 * 60_000;
+      await reader.pollOnce();
+      assert.equal(reader.retryListLength, 1);
+      store.busySlot = slotOf('L-ubusy');
+      await reader.pollOnce();
+      assert.ok(jti in stub.errs);
+      assert.ok(store.get(slotOf('L-ubusy')), 'the row is still there');
+      assert.equal(reader.retryListLength, 1, 'and the event is still pending');
+      store.busySlot = undefined;
+      await reader.pollOnce();
+      assert.equal(store.get(slotOf('L-ubusy')), undefined);
+      assert.equal(reader.retryListLength, 0);
+    });
+
+    it('an account event naming only a session follows an unreadable session row to its owner by the clear subject hash', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      const store = new MemorySessionStore();
+      const { writer, reader, ended } = setup(store, clock);
+      await reader.start();
+      reader.stop();
+      writer.add({ ...who('uown'), localId: 'L-uown-foreign', idpSession: 'IDP-uown-1' });
+      await reader.track('L-uown-ok', login('uown', 'IDP-uown-2'));
+      await reader.track('L-uown-other', login('uown-other', 'IDP-uown-3'));
+      const jti = set(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-uown-1' } });
+      await reader.pollOnce();
+      assert.deepEqual(ended, ['L-uown-ok'], 'the owner\'s readable session is ended');
+      assert.equal(await reader.isTracked('L-uown-other'), true);
+      assert.ok(!stub.acked.includes(jti), 'the unreadable row leaves the SET for redelivery');
+      stub.queue.delete(jti);
+    });
+
     it('a row that changes between the read and the delete is not deleted blindly', async () => {
       const clock = { w: Date.now(), r: Date.now() };
       const store = new RacingStore();
@@ -905,6 +958,52 @@ describe('the Shared Signals receiver', () => {
       assert.equal(store.get(slotOf('L-ur3-plain')), undefined, 'the unchanged captured row is deleted');
       assert.ok(store.get(slotOf('L-ur3-raced')), 'the row that changed is kept');
     });
+  });
+
+  it('a retry-list event past its deadline is dropped unapplied, with one line; one just inside it is still applied', async () => {
+    const warns: string[] = [];
+    let t = Date.now();
+    let tried = 0;
+    const index = hooked(new MemorySessionIndex({ absoluteLifetime: 60_000 }), { lookup: () => { tried += 1; throw new Error('database down'); } });
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, retryWindowMs: 0, now: () => t, onEndSessions: () => {}, log: { info() {}, warn: (m: string) => { warns.push(m); }, error() {} } });
+    await r.start();
+    r.stop();
+    const first = t;
+    set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:deadline-1' });
+    set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:deadline-2' });
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 2);
+    // The deadline: the first failure, plus the window (0), plus the lifetime (60 s), plus 60 s.
+    t = first + 120_000;
+    tried = 0;
+    await r.pollOnce();
+    assert.equal(tried, 2, 'just inside: still applied');
+    assert.equal(r.retryListLength, 2);
+    t = first + 120_001;
+    tried = 0;
+    await r.pollOnce();
+    assert.equal(tried, 0, 'past it: not applied');
+    assert.equal(r.retryListLength, 0, 'dropped');
+    assert.equal(warns.filter((m) => /past their retry deadline/.test(m)).length, 1);
+  });
+
+  it('a bare opaque subject is the subject identifier: it ends that person\'s sessions, and never a session it happens to equal', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-bo-1', login('bo', 'IDP-bo-1'));
+    await r.track('L-bo-2', login('bo', 'IDP-bo-2'));
+    await r.track('L-bo2-1', login('bo2', 'IDP-bo2-1'));
+    await r.track('L-bs-1', login('bs', 'IDP-bs-1'));
+    set(stub, EVENT.accountDisabled, { format: 'opaque', id: 'urn:uuid:bo' });
+    set(stub, EVENT.accountDisabled, { format: 'opaque', id: 'IDP-bs-1' });
+    set(stub, EVENT.accountDisabled, { format: 'complex', user: { format: 'opaque', id: 'urn:uuid:bo2' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended.sort(), ['L-bo-1', 'L-bo-2', 'L-bo2-1']);
+    assert.equal(await r.isTracked('L-bs-1'), true, 'an opaque id equal to a session id ends nothing');
   });
 
   it('an account event whose subject names only a session ends every session of that session\'s owner', async () => {

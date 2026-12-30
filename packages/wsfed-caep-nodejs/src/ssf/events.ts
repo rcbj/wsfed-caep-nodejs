@@ -77,7 +77,11 @@ export const MORE_ENDING_EVENTS: readonly string[] = [
 
 /** Who and what an event's subject names, in the terms the session index is searched by. */
 export interface SubjectRef {
-  /** The person: an `iss_sub`'s `sub` (when its `iss` is the transmitter's issuer). */
+  /**
+   * The person: an `iss_sub`'s `sub` (when its `iss` is the transmitter's issuer), or an `opaque`
+   * subject's `id` (bare, or as a complex subject's `user`): a bare opaque subject is the subject
+   * identifier.
+   */
   person?: string;
   /** An `email` subject's address. */
   email?: string;
@@ -109,14 +113,18 @@ export function subjectOf(subId: unknown, issuer: string): SubjectRef {
   if (format === 'complex' || (!format && (id.user || id.session))) {
     const user = simple(id.user as Record<string, unknown>, issuer);
     const session = simple(id.session as Record<string, unknown>, issuer);
-    if (user.sub) out.person = user.sub;
+    // A user given as an opaque identifier is the subject identifier, as a bare opaque subject is.
+    const person = user.sub ?? user.opaque;
+    if (person) out.person = person;
     if (user.email) out.email = user.email;
     const s = session.opaque ?? session.sub;
     if (s) out.idpSession = s;
     return out;
   }
   const one = simple(id, issuer);
-  if (one.sub) out.person = one.sub;
+  // A bare opaque subject is the subject identifier, never a session.
+  const person = one.sub ?? one.opaque;
+  if (person) out.person = person;
   if (one.email) out.email = one.email;
   return out;
 }
