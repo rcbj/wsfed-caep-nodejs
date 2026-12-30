@@ -588,19 +588,22 @@ class IndexCore {
       const owners: Array<{ person?: string | undefined; email?: string | undefined }> = [];
       const unreadable: UnreadableRow[] = [];
       let missed = false;
-      const cannotRead = (row: SessionRow): void => {
+      // `withOwner`: a row that only cannot be opened still names its owner by its clear columns. A row
+      // whose entry contradicts its column does not: those columns are not to be trusted, and following
+      // them could reach another person's sessions.
+      const cannotRead = (row: SessionRow, withOwner: boolean): void => {
         missed = true;
         unreadable.push({
           slot: row.slot, version: row.version,
           ...(row.marker === undefined ? {} : { marker: row.marker }),
-          ...(row.person === undefined ? {} : { personHash: row.person }),
-          ...(row.email === undefined ? {} : { emailHash: row.email }),
+          ...(withOwner && row.person !== undefined ? { personHash: row.person } : {}),
+          ...(withOwner && row.email !== undefined ? { emailHash: row.email } : {}),
         });
       };
       for (const row of rows) {
         const e = this.#decode(row);
         if (e === 'miss') {
-          cannotRead(row);
+          cannotRead(row, true);
           continue;
         }
         if (e === 'bad') {
@@ -612,7 +615,7 @@ class IndexCore {
         // row this process cannot read (kept, and the event left for redelivery), not deleted: its
         // clear column is what disagrees, and the entry itself authenticated.
         if (this.#hash(field, e[field]) !== hash || (value !== undefined && e[field] !== value)) {
-          cannotRead(row);
+          cannotRead(row, false);
           continue;
         }
         // createdAt in whole seconds, as an `iat` is: a session made later within the iat's own second
