@@ -181,3 +181,24 @@ describe('review: the nits', () => {
     assert.throws(() => new MemorySessionIndex({ store, whenFull: 'drop-oldest' }), TypeError);
   });
 });
+
+describe('review: a lookup checks the entry against the hash it was found by', () => {
+  it('a row filed under one person\'s hash whose entry holds another person is no match, and counts as unreadable', () => {
+    const store = new MemorySessionStore();
+    const index = new MemorySessionIndex({ store });
+    index.add(session('h1', { person: 'urn:uuid:filed-a' }));
+    index.add(session('h2', { person: 'urn:uuid:filed-b' }));
+    const a = store.get(slotOf(store, 'local-h1'))!;
+    const b = store.get(slotOf(store, 'local-h2'))!;
+    // b's entry still decrypts to filed-b; its clear column now says filed-a.
+    store.compareAndSet(b.slot, b.version, { ...b, person: a.person });
+    const byValue = index.lookup('person', 'urn:uuid:filed-a');
+    assert.deepEqual(byValue.ids, ['local-h1']);
+    assert.equal(byValue.missed, true, 'the mis-filed row is counted as unreadable');
+    assert.deepEqual(byValue.unreadable?.map((r) => r.slot), [b.slot]);
+    const byHash = index.lookupHashed('person', a.person!);
+    assert.deepEqual(byHash.ids, ['local-h1'], 'also when looked up by the hash alone');
+    assert.equal(byHash.missed, true);
+    assert.equal(store.size, 2, 'and nothing is deleted');
+  });
+});
