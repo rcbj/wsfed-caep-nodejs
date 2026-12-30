@@ -37,7 +37,7 @@ import { pemThumbprint, POLICIES_CHANGED_EVENT, wantsEvents, type EventStreamSta
 import type { WsFedLogin } from '../token.ts';
 import { DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, subjectOf, type SubjectRef } from './events.ts';
 import { verifyCompactJws, type Jwk } from './jws.ts';
-import { MemorySessionIndex, trackedFrom, type SessionField, type SessionIndex, type SessionLookup, type TrackedSession } from './session-index.ts';
+import { MemorySessionIndex, trackedFrom, type SessionField, type SessionIndex, type SessionLookup, type TrackedSession, type UnreadableRow } from './session-index.ts';
 
 /**
  * `s` without its trailing slashes. A loop, not `replace(/\/+$/, '')`: that regex is retried at every
@@ -68,6 +68,9 @@ export const DEFAULT_RETRY_CLOCK_SKEW_MS = 60_000;
 const LEFT_FOR_REDELIVERY = 'ssf: a SET was left for redelivery: the session index could not be read or changed';
 const REFUSED_FOR_RETRY = 'the session index could not be read or changed';
 const RETRY_LIST_FULL = 'ssf: the retry list is full; the oldest events on it are dropped, and the sessions they name are not ended';
+const RETRY_DEADLINE = 'ssf: events past their retry deadline were dropped from the retry list; the sessions they name are not ended';
+/** When the index's absolute lifetime is off, or unknown, a retry deadline counts 30 days instead. */
+const RETRY_DEADLINE_LIFETIME_MS = 30 * 24 * 3600_000;
 const RETRY_BUDGET_SPENT = 'ssf: the retry list is longer than one poll applies; the rest wait for the next polls';
 const UNTRACK_KEY = 'ssf: a sign-out could not reach the session index (its key is not to hand); the entry ends with its lifetime';
 const CALLBACK_FAILED = 'ssf: onEndSessions threw; the sessions were removed from the session index and the SET is acknowledged';
@@ -76,6 +79,12 @@ const CALLBACK_FAILED = 'ssf: onEndSessions threw; the sessions were removed fro
 class Redeliver extends Error {
   /** The SET's events not yet applied, when the error leaves `#handle`. */
   remaining: RetryItem[] = [];
+  /**
+   * The event that failed, and the rows its lookup matched and could not open: undefined when the
+   * lookup itself failed, so the person's sessions could not be listed at all.
+   */
+  failedType?: string | undefined;
+  unreadable?: UnreadableRow[] | undefined;
 
   constructor(message: string) {
     super(message);
@@ -97,7 +106,24 @@ interface RetryItem {
    * it is applied again, so a later sign-in is not ended by an old event.
    */
   createdBy?: number | undefined;
+  /**
+   * Set when the event goes on the retry list: the rows its lookup could not open when the SET first
+   * failed. A re-apply deletes only these, and only while each still carries the same sign-in marker.
+   */
+  captured?: Capture | undefined;
+  /**
+   * Set when the event goes on the retry list: past this time (milliseconds) it is dropped, unapplied.
+   * The SET's first failure here, plus `retryWindowMs`, plus the index's absolute lifetime (30 days
+   * when it is off or unknown), plus 60 seconds.
+   */
+  deadline?: number | undefined;
 }
+
+/**
+ * What the first failure of an event listed: the rows it could not open (an empty list when there were
+ * none), or `missing` when the person's sessions could not be listed at all.
+ */
+type Capture = UnreadableRow[] | 'missing';
 
 /**
  * Runs one session-index step for a SET. Any failure (the store's, the key provider's, a row under a
@@ -237,7 +263,7 @@ export class SignalsReceiver {
    * The SETs left for redelivery, by jti, oldest first: when each first failed, and which of its event
    * types have been applied (a redelivery does not apply them, or run their handlers, again).
    */
-  readonly #failing = new Map<string, { first: number; done: Set<string> }>();
+  readonly #failing = new Map<string, { first: number; done: Set<string>; captured: Map<string, Capture> }>();
   /** Events past the retry window, applied again at the start of every poll; oldest first. */
   #retry: RetryItem[] = [];
   /** A run of drops from the full retry list has been logged; ends when the list has room. */
@@ -596,7 +622,7 @@ export class SignalsReceiver {
         // it again: reporting it would make the transmitter drop a revocation (RFC 8936 section 2.4).
         // Past the window it is reported, and its events are kept here and applied at every poll.
         if (err instanceof Redeliver) {
-          this.#leftForRedelivery(jti, err.remaining);
+          this.#leftForRedelivery(jti, err.remaining, err.failedType, err.unreadable ?? 'missing');
           continue;
         }
         // RFC 8936 section 2.4: a SET the receiver could not accept is reported, not acknowledged.
@@ -649,7 +675,8 @@ export class SignalsReceiver {
       } catch (err) {
         if (err instanceof Redeliver) {
           err.remaining = items.filter((i) => !done.has(i.type));
-          this.#remember(jti, done);
+          err.failedType = item.type;
+          this.#remember(jti, done, item.type, err.unreadable ?? 'missing');
         }
         throw err;
       }
@@ -700,10 +727,32 @@ export class SignalsReceiver {
         event.ended = false;
       }
     }
-    if (failed) throw failed;
+    if (failed) {
+      // The sessions were listed; a removal failed.
+      failed.unreadable = found.unreadable ?? [];
+      throw failed;
+    }
     // A row this process could not open matched: the sessions it could read are ended, and the event is
     // left for redelivery so that the rest are too.
-    if (found.missed) throw new Redeliver('the session index\'s key is not to hand');
+    if (found.missed) {
+      // Past the redelivery bound (an event from the retry list): the rows captured at its first
+      // failure are deleted, each only while it still carries its sign-in marker; any other row this
+      // process cannot open is a newer sign-in and is kept, and is no failure. When the first failure
+      // could not list the person's sessions at all, this first listing becomes the capture, and the
+      // event stays on the list: the captured rows are deleted at the next retry.
+      if (item.captured === 'missing' && this.#index.discardUnreadable) {
+        item.captured = found.unreadable ?? [];
+        throw new Redeliver('the session index\'s key is not to hand');
+      } else if (Array.isArray(item.captured) && this.#index.discardUnreadable) {
+        const slots = new Set((found.unreadable ?? []).map((r) => r.slot));
+        const mine = item.captured.filter((r) => slots.has(r.slot));
+        if (mine.length) await indexStep(async () => this.#index.discardUnreadable!(mine));
+      } else {
+        const redeliver = new Redeliver('the session index\'s key is not to hand');
+        redeliver.unreadable = found.unreadable;
+        throw redeliver;
+      }
+    }
     // A handler's failure is the APPLICATION's, not the SET's: it is logged, the other handlers still
     // run, and the SET is still acknowledged. Reporting it in setErrs would tell the transmitter a valid
     // SET was invalid, and the transmitter drops what it is told is invalid.
@@ -722,10 +771,14 @@ export class SignalsReceiver {
   }
 
   /** Records a SET's first failure (once, with one fixed log line) and the event types already applied. */
-  #remember(jti: string, done: Set<string>): void {
+  #remember(jti: string, done: Set<string>, type: string, unreadable: Capture): void {
     const known = this.#failing.get(jti);
     if (known) {
       known.done = done;
+      // The rows are captured at the first failure that could list them: one written since is a newer
+      // sign-in. A failure that could not list them leaves the capture missing.
+      const had = known.captured.get(type);
+      if (had === undefined || had === 'missing') known.captured.set(type, unreadable);
       return;
     }
     // Forgotten while in its window: it is past the window now, and was logged when it first failed.
@@ -736,7 +789,7 @@ export class SignalsReceiver {
       if (this.#pastWindow.size >= this.#failureTrackSize) this.#pastWindow.delete(this.#pastWindow.keys().next().value!);
       this.#pastWindow.set(oldest, record.first);
     }
-    this.#failing.set(jti, { first: this.#now(), done });
+    this.#failing.set(jti, { first: this.#now(), done, captured: new Map([[type, unreadable]]) });
     this.#o.log.warn(LEFT_FOR_REDELIVERY);
   }
 
@@ -750,7 +803,7 @@ export class SignalsReceiver {
    * its first failure it is not reported either, and the transmitter delivers it again. Past the window
    * it is reported in `setErrs` and its remaining events go on the retry list.
    */
-  #leftForRedelivery(jti: string, remaining: RetryItem[]): void {
+  #leftForRedelivery(jti: string, remaining: RetryItem[], failedType: string | undefined, unreadable: Capture): void {
     const failing = this.#failing.get(jti);
     const forgotten = this.#pastWindow.get(jti);
     const first = failing?.first ?? forgotten ?? this.#now();
@@ -765,7 +818,13 @@ export class SignalsReceiver {
     for (const listed of remaining) {
       // The earlier of the SET's iat and its first failure here: an iat that is skewed late, or missing,
       // cannot widen what a late re-apply ends.
-      const item = { ...listed, createdBy: this.#cutoff(listed.iat, first) };
+      // The rows captured at its first failure here; for a SET this receiver no longer remembers, the
+      // rows of this failure, which is the first it knows of. An event not yet looked up has listed
+      // nothing: its capture is missing.
+      const captured = failing?.captured.get(listed.type) ?? (listed.type === failedType ? unreadable : 'missing');
+      const life = this.#index.absoluteLifetime;
+      const deadline = first + this.#retryWindow + (life && life > 0 ? life : RETRY_DEADLINE_LIFETIME_MS) + 60_000;
+      const item = { ...listed, createdBy: this.#cutoff(listed.iat, first), captured, deadline };
       if (this.#retry.length >= this.#retryListSize) {
         this.#retry.shift();
         if (!this.#retryDropping) this.#o.log.error(RETRY_LIST_FULL);
@@ -782,6 +841,15 @@ export class SignalsReceiver {
    */
   async #applyRetryList(): Promise<void> {
     if (!this.#retry.length) return;
+    // An event past its deadline is dropped before anything is applied: every session it could name
+    // has ended by then. One line per pass that drops any.
+    const now = this.#now();
+    const live = this.#retry.filter((item) => item.deadline === undefined || item.deadline >= now);
+    if (live.length < this.#retry.length) {
+      this.#retry = live;
+      this.#o.log.warn(RETRY_DEADLINE);
+      if (!live.length) return;
+    }
     const started = this.#now();
     const waiting = this.#retry.length;
     const budget = Math.min(waiting, RETRY_BUDGET_ENTRIES);
@@ -816,15 +884,51 @@ export class SignalsReceiver {
    * The local sessions an event names. A CAEP session-revoked with an IdP session names only the local
    * sessions started from it. Every other event names every local session of the person (by subject,
    * then email), whatever session a complex subject also names: an account event is about the account.
-   * A complex subject that names only a session names the local sessions started from it.
+   * An account event whose subject names only a session is about the person who owns that session:
+   * it names every local session of each owner the index knows, and only the session's own local
+   * sessions when it knows none (or the index has no `lookup`, which answers owners).
    */
   async #sessionsFor(type: string, subject: SubjectRef, createdBy?: number): Promise<SessionLookup> {
     if (type === EVENT.verification || type === EVENT.streamUpdated) return { ids: [], missed: false };
     if (type === EVENT.sessionRevoked && subject.idpSession) return this.#lookup('idpSession', subject.idpSession, createdBy);
     if (subject.person) return this.#lookup('person', subject.person, createdBy);
     if (subject.email) return this.#lookup('email', subject.email, createdBy);
-    if (subject.idpSession) return this.#lookup('idpSession', subject.idpSession, createdBy);
+    if (subject.idpSession) return this.#ownersOf(subject.idpSession, createdBy);
     return { ids: [], missed: false };
+  }
+
+  /** Every local session of the people who own this IdP session's local sessions; just those when none is known. */
+  async #ownersOf(idpSession: string, createdBy?: number): Promise<SessionLookup> {
+    const named = await this.#lookup('idpSession', idpSession, createdBy);
+    const ids = new Set(named.ids);
+    let missed = named.missed;
+    const unreadable = [...(named.unreadable ?? [])];
+    const seen = new Set<string>();
+    for (const owner of named.owners ?? []) {
+      const [field, value]: [SessionField, string] | [undefined, undefined] = owner.person !== undefined
+        ? ['person', owner.person] : owner.email !== undefined ? ['email', owner.email] : [undefined, undefined];
+      if (!field || seen.has(`${field}\u0000${value}`)) continue;
+      seen.add(`${field}\u0000${value}`);
+      const all = await this.#lookup(field, value, createdBy);
+      for (const id of all.ids) ids.add(id);
+      missed ||= all.missed;
+      for (const row of all.unreadable ?? []) if (!unreadable.some((r) => r.slot === row.slot)) unreadable.push(row);
+    }
+    // A session row this process cannot open still names its owner by the clear hash of their subject
+    // (else their email): followed without opening it, to the owner's other sessions.
+    if (this.#index.lookupHashed) {
+      for (const row of named.unreadable ?? []) {
+        const [field, hash]: ['person' | 'email', string] | [undefined, undefined] = row.personHash !== undefined
+          ? ['person', row.personHash] : row.emailHash !== undefined ? ['email', row.emailHash] : [undefined, undefined];
+        if (!field || seen.has(`#${field}\u0000${hash}`)) continue;
+        seen.add(`#${field}\u0000${hash}`);
+        const all = await this.#index.lookupHashed(field, hash, createdBy === undefined ? undefined : { createdBy });
+        for (const id of all.ids) ids.add(id);
+        missed ||= all.missed;
+        for (const r of all.unreadable ?? []) if (!unreadable.some((u) => u.slot === r.slot)) unreadable.push(r);
+      }
+    }
+    return { ids: [...ids], missed, unreadable };
   }
 
   /**

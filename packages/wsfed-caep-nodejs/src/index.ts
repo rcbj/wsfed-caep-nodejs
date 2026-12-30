@@ -47,7 +47,7 @@ export {
   DEFAULT_IDLE_TIMEOUT, DEFAULT_ABSOLUTE_LIFETIME,
 } from './ssf/session-index.ts';
 export type {
-  MemorySessionStoreOptions, SessionField, SessionIndex, SessionIndexOptions, SessionLookup, LookupOptions, WhenFull, SessionRow, SessionRowInput, SessionStore, TrackedSession,
+  MemorySessionStoreOptions, SessionField, SessionIndex, SessionIndexOptions, SessionLookup, LookupOptions, UnreadableRow, WhenFull, SessionRow, SessionRowInput, SessionStore, TrackedSession,
 } from './ssf/session-index.ts';
 export { RandomCacheKeyProvider, StaticCacheKeyProvider } from './cache-crypto.ts';
 export type { CacheKey, CacheKeyProvider } from './cache-crypto.ts';

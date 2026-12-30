@@ -10,9 +10,10 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RISC_EVENTS, StaticCacheKeyProvider, type TrackedSession, StoredSessionIndex, type SessionRow, type SessionStore, type SessionField, type LookupOptions, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
+import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RISC_EVENTS, StaticCacheKeyProvider, type TrackedSession, StoredSessionIndex, type SessionRow, type SessionStore, type SessionField, type LookupOptions, type UnreadableRow, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
 import { randomBytes } from 'node:crypto';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
+import { slotKey } from '../src/cache-crypto.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const other = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -89,6 +90,8 @@ function hooked(inner: MemorySessionIndex, hooks: { take?: (id: string) => void;
     byPerson: (p: string) => { hooks.byPerson?.(p); return inner.byPerson(p); }, byEmail: (e: string) => inner.byEmail(e), byIdpSession: (x: string) => inner.byIdpSession(x),
     take: async (id: string) => { hooks.take?.(id); return inner.take(id); },
     lookup: async (f: SessionField, v: string, o?: LookupOptions) => { hooks.lookup?.(v); return inner.lookup(f, v, o); },
+    discardUnreadable: (rows: UnreadableRow[]) => inner.discardUnreadable(rows),
+    absoluteLifetime: inner.absoluteLifetime,
   };
 }
 
@@ -732,7 +735,278 @@ describe('the Shared Signals receiver', () => {
     assert.equal(warns.filter((m) => /longer than one poll applies/.test(m)).length, 1);
   });
 
-  it('a complex subject that names only a session ends the local sessions started from it', async () => {
+  describe('unreadable rows under a person, within and past the redelivery bound', () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const NS = 'wsfed-caep-nodejs/sessions';
+
+    /** A store whose next versioned delete of `slot` is beaten by `race()` first. */
+    class RacingStore extends MemorySessionStore {
+      raceSlot: string | undefined;
+      race: (() => void) | undefined;
+
+      override delete(slot: string, expectedVersion?: number): boolean {
+        if (expectedVersion !== undefined && slot === this.raceSlot && this.race) {
+          const race = this.race;
+          this.race = undefined;
+          race();
+        }
+        return super.delete(slot, expectedVersion);
+      }
+    }
+
+    /** A writer under k2 (and, for the re-seal, k3), a reader holding only k1, over one store. */
+    function setup(store: MemorySessionStore, clock: { w: number; r: number }) {
+      const ik = randomBytes(32);
+      const k1 = randomBytes(32);
+      const k2 = randomBytes(32);
+      const writerKey = new StaticCacheKeyProvider({ k1, k2 }, 'k2', ik);
+      const writer = new MemorySessionIndex({ store, cacheKeyProvider: writerKey, idleTimeout: 24 * 3600_000, now: () => clock.w });
+      const resealer = new MemorySessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2, k3: randomBytes(32) }, 'k3', ik), idleTimeout: 24 * 3600_000, now: () => clock.w });
+      const ended: string[] = [];
+      const reader = new SignalsReceiver({
+        transmitter: stub.url, sessionIndex: new MemorySessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik), now: () => clock.r }),
+        now: () => clock.r, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet,
+      });
+      const slotOf = (localId: string) => slotKey(writerKey, `${NS}\u0000session\u0000${localId}`);
+      return { writer, resealer, reader, ended, slotOf };
+    }
+
+    const who = (p: string) => ({ localId: '', person: `urn:uuid:${p}` });
+
+    it('within the bound an unreadable row is kept, the readable ones end, and the SET is not acknowledged; past it the captured row is deleted after a touch and a re-seal', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      const store = new MemorySessionStore();
+      const { writer, resealer, reader, ended, slotOf } = setup(store, clock);
+      await reader.start();
+      reader.stop();
+      writer.add({ ...who('ur1'), localId: 'L-ur1-foreign' });
+      await reader.track('L-ur1-ok', login('ur1', 'IDP-ur1-ok'));
+      const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ur1' });
+      await reader.pollOnce();
+      await reader.pollOnce();
+      assert.deepEqual(ended, ['L-ur1-ok'], 'the readable session is reported');
+      assert.ok(!stub.acked.includes(jti) && !(jti in stub.errs), 'the SET is not acknowledged');
+      assert.ok(store.get(slotOf('L-ur1-foreign')), 'the unreadable row is kept inside the bound');
+      // The same sign-in written again: an idle-time write-back, then a re-seal under a newer key.
+      const before = store.get(slotOf('L-ur1-foreign'))!;
+      clock.w += 120_000;
+      assert.equal(writer.has('L-ur1-foreign'), true);
+      clock.w += 120_000;
+      assert.equal(resealer.has('L-ur1-foreign'), true);
+      const after = store.get(slotOf('L-ur1-foreign'))!;
+      assert.notEqual(after.version, before.version, 'written again');
+      assert.notEqual(JSON.parse(after.data).kid, JSON.parse(before.data).kid, 're-sealed');
+      clock.r += 16 * 60_000;
+      await reader.pollOnce();
+      await reader.pollOnce();
+      assert.ok(jti in stub.errs, 'past the bound: reported');
+      await reader.pollOnce();
+      assert.equal(store.get(slotOf('L-ur1-foreign')), undefined, 'the captured row is deleted by its marker');
+      assert.equal(reader.retryListLength, 0);
+    });
+
+    it('past the bound a newer sign-in in the same slot, and a row not captured, are kept', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      const store = new MemorySessionStore();
+      const { writer, reader, slotOf } = setup(store, clock);
+      await reader.start();
+      reader.stop();
+      writer.add({ ...who('ur2'), localId: 'L-ur2-captured' });
+      writer.add({ ...who('ur2'), localId: 'L-ur2-again' });
+      const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ur2' });
+      await reader.pollOnce();
+      assert.ok(!(jti in stub.errs));
+      // After the first failure: L-ur2-again signs in again (same slot, a new sign-in), and a new one.
+      writer.remove('L-ur2-again');
+      writer.add({ ...who('ur2'), localId: 'L-ur2-again' });
+      writer.add({ ...who('ur2'), localId: 'L-ur2-new' });
+      clock.r += 16 * 60_000;
+      await reader.pollOnce();
+      await reader.pollOnce();
+      await reader.pollOnce();
+      assert.ok(jti in stub.errs);
+      assert.equal(store.get(slotOf('L-ur2-captured')), undefined, 'the captured row is deleted');
+      assert.ok(store.get(slotOf('L-ur2-again')), 'the newer sign-in in the same slot is kept');
+      assert.ok(store.get(slotOf('L-ur2-new')), 'a row not captured is kept');
+    });
+
+    it('past the bound, with the sessions listed at the first failure, a later unreadable row is kept and the event settles', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      const store = new MemorySessionStore();
+      const { writer, reader, slotOf } = setup(store, clock);
+      await reader.start();
+      reader.stop();
+      await reader.track('L-ua-ok', login('ua', 'IDP-ua-ok'));
+      writer.add({ ...who('ua'), localId: 'L-ua-captured' });
+      const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ua' });
+      await reader.pollOnce();
+      writer.add({ ...who('ua'), localId: 'L-ua-later' });
+      clock.r += 16 * 60_000;
+      await reader.pollOnce();
+      assert.equal(reader.retryListLength, 1);
+      await reader.pollOnce();
+      assert.ok(jti in stub.errs);
+      assert.equal(store.get(slotOf('L-ua-captured')), undefined);
+      assert.ok(store.get(slotOf('L-ua-later')), 'the later row is kept');
+      assert.equal(reader.retryListLength, 0, 'and is no failure: the event settles');
+    });
+
+    it('past the bound, with the sessions not listed at the first failure, the event waits for a listing, which becomes the capture', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      const store = new MemorySessionStore();
+      const ik = randomBytes(32);
+      const k1 = randomBytes(32);
+      const writerKey = new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', ik);
+      const writer = new MemorySessionIndex({ store, cacheKeyProvider: writerKey, now: () => clock.w });
+      let broken = true;
+      const index = hooked(new MemorySessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik), now: () => clock.r }), { lookup: () => { if (broken) throw new Error('database down'); } });
+      const reader = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, now: () => clock.r, onEndSessions: () => {}, log: quiet });
+      const slotOf = (localId: string) => slotKey(writerKey, `${NS}\u0000session\u0000${localId}`);
+      await reader.start();
+      reader.stop();
+      writer.add({ ...who('ub'), localId: 'L-ub-before' });
+      const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ub' });
+      await reader.pollOnce();
+      clock.r += 16 * 60_000;
+      await reader.pollOnce();
+      assert.equal(reader.retryListLength, 1, 'retry-listed, nothing captured');
+      for (let i = 0; i < 3; i++) await reader.pollOnce();
+      assert.ok(jti in stub.errs);
+      assert.equal(reader.retryListLength, 1, 'pending while the sessions cannot be listed');
+      broken = false;
+      await reader.pollOnce();
+      assert.equal(reader.retryListLength, 1, 'the first listing is the capture; still pending');
+      assert.ok(store.get(slotOf('L-ub-before')), 'and nothing is deleted on it');
+      writer.add({ ...who('ub'), localId: 'L-ub-after' });
+      await reader.pollOnce();
+      assert.equal(store.get(slotOf('L-ub-before')), undefined, 'the captured row is deleted by its marker');
+      assert.ok(store.get(slotOf('L-ub-after')), 'a row created after the listing is kept');
+      assert.equal(reader.retryListLength, 0);
+    });
+
+    it('a captured row that changes under every compare-and-delete is not counted as handled: the event stays pending', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      // Every versioned delete of the slot loses to a write of the same sign-in (its marker kept).
+      class BusyStore extends MemorySessionStore {
+        busySlot: string | undefined;
+
+        override delete(slot: string, expectedVersion?: number): boolean {
+          if (expectedVersion !== undefined && slot === this.busySlot) {
+            const row = super.get(slot);
+            if (row) super.compareAndSet(slot, row.version, { ...row });
+          }
+          return super.delete(slot, expectedVersion);
+        }
+      }
+      const store = new BusyStore();
+      const { writer, reader, slotOf } = setup(store, clock);
+      await reader.start();
+      reader.stop();
+      writer.add({ ...who('ubusy'), localId: 'L-ubusy' });
+      const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ubusy' });
+      await reader.pollOnce();
+      clock.r += 16 * 60_000;
+      await reader.pollOnce();
+      assert.equal(reader.retryListLength, 1);
+      store.busySlot = slotOf('L-ubusy');
+      await reader.pollOnce();
+      assert.ok(jti in stub.errs);
+      assert.ok(store.get(slotOf('L-ubusy')), 'the row is still there');
+      assert.equal(reader.retryListLength, 1, 'and the event is still pending');
+      store.busySlot = undefined;
+      await reader.pollOnce();
+      assert.equal(store.get(slotOf('L-ubusy')), undefined);
+      assert.equal(reader.retryListLength, 0);
+    });
+
+    it('an account event naming only a session follows an unreadable session row to its owner by the clear subject hash', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      const store = new MemorySessionStore();
+      const { writer, reader, ended } = setup(store, clock);
+      await reader.start();
+      reader.stop();
+      writer.add({ ...who('uown'), localId: 'L-uown-foreign', idpSession: 'IDP-uown-1' });
+      await reader.track('L-uown-ok', login('uown', 'IDP-uown-2'));
+      await reader.track('L-uown-other', login('uown-other', 'IDP-uown-3'));
+      const jti = set(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-uown-1' } });
+      await reader.pollOnce();
+      assert.deepEqual(ended, ['L-uown-ok'], 'the owner\'s readable session is ended');
+      assert.equal(await reader.isTracked('L-uown-other'), true);
+      assert.ok(!stub.acked.includes(jti), 'the unreadable row leaves the SET for redelivery');
+      stub.queue.delete(jti);
+    });
+
+    it('a row that changes between the read and the delete is not deleted blindly', async () => {
+      const clock = { w: Date.now(), r: Date.now() };
+      const store = new RacingStore();
+      const { writer, reader, slotOf } = setup(store, clock);
+      await reader.start();
+      reader.stop();
+      writer.add({ ...who('ur3'), localId: 'L-ur3-plain' });
+      writer.add({ ...who('ur3'), localId: 'L-ur3-raced' });
+      const jti = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:ur3' });
+      await reader.pollOnce();
+      clock.r += 16 * 60_000;
+      await reader.pollOnce();
+      assert.equal(reader.retryListLength, 1, 'retry-listed');
+      // Between the retry's read and its delete, the session signs in again.
+      store.raceSlot = slotOf('L-ur3-raced');
+      store.race = () => { writer.remove('L-ur3-raced'); writer.add({ ...who('ur3'), localId: 'L-ur3-raced' }); };
+      await reader.pollOnce();
+      assert.ok(jti in stub.errs);
+      assert.equal(store.race, undefined, 'the race ran');
+      assert.equal(store.get(slotOf('L-ur3-plain')), undefined, 'the unchanged captured row is deleted');
+      assert.ok(store.get(slotOf('L-ur3-raced')), 'the row that changed is kept');
+    });
+  });
+
+  it('a retry-list event past its deadline is dropped unapplied, with one line; one just inside it is still applied', async () => {
+    const warns: string[] = [];
+    let t = Date.now();
+    let tried = 0;
+    const index = hooked(new MemorySessionIndex({ absoluteLifetime: 60_000 }), { lookup: () => { tried += 1; throw new Error('database down'); } });
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, retryWindowMs: 0, now: () => t, onEndSessions: () => {}, log: { info() {}, warn: (m: string) => { warns.push(m); }, error() {} } });
+    await r.start();
+    r.stop();
+    const first = t;
+    set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:deadline-1' });
+    set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:deadline-2' });
+    await r.pollOnce();
+    assert.equal(r.retryListLength, 2);
+    // The deadline: the first failure, plus the window (0), plus the lifetime (60 s), plus 60 s.
+    t = first + 120_000;
+    tried = 0;
+    await r.pollOnce();
+    assert.equal(tried, 2, 'just inside: still applied');
+    assert.equal(r.retryListLength, 2);
+    t = first + 120_001;
+    tried = 0;
+    await r.pollOnce();
+    assert.equal(tried, 0, 'past it: not applied');
+    assert.equal(r.retryListLength, 0, 'dropped');
+    assert.equal(warns.filter((m) => /past their retry deadline/.test(m)).length, 1);
+  });
+
+  it('a bare opaque subject is the subject identifier: it ends that person\'s sessions, and never a session it happens to equal', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-bo-1', login('bo', 'IDP-bo-1'));
+    await r.track('L-bo-2', login('bo', 'IDP-bo-2'));
+    await r.track('L-bo2-1', login('bo2', 'IDP-bo2-1'));
+    await r.track('L-bs-1', login('bs', 'IDP-bs-1'));
+    set(stub, EVENT.accountDisabled, { format: 'opaque', id: 'urn:uuid:bo' });
+    set(stub, EVENT.accountDisabled, { format: 'opaque', id: 'IDP-bs-1' });
+    set(stub, EVENT.accountDisabled, { format: 'complex', user: { format: 'opaque', id: 'urn:uuid:bo2' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended.sort(), ['L-bo-1', 'L-bo-2', 'L-bo2-1']);
+    assert.equal(await r.isTracked('L-bs-1'), true, 'an opaque id equal to a session id ends nothing');
+  });
+
+  it('an account event whose subject names only a session ends every session of that session\'s owner', async () => {
     const quiet = { info() {}, warn() {}, error() {} };
     const ended: string[] = [];
     const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
@@ -740,11 +1014,45 @@ describe('the Shared Signals receiver', () => {
     r.stop();
     await r.track('L-so-1', login('so', 'IDP-so-1'));
     await r.track('L-so-2', login('so', 'IDP-so-2'));
+    await r.track('L-so-other', login('so-other', 'IDP-so-other'));
     set(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-so-1' } });
     await r.pollOnce();
     await r.pollOnce();
-    assert.deepEqual(ended, ['L-so-1']);
-    assert.equal(await r.isTracked('L-so-2'), true);
+    assert.deepEqual(ended.sort(), ['L-so-1', 'L-so-2']);
+    assert.equal(await r.isTracked('L-so-2'), false);
+    assert.equal(await r.isTracked('L-so-other'), true, 'another person is untouched');
+  });
+
+  it('an account event naming only a session with no known owner ends only that session', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    // A sign-in that carried neither the person's subject nor an email address.
+    const anonymous = (sessionIndex: string): WsFedLogin => ({ ...login('x', sessionIndex), nameId: 'opaque-name', attributes: {} });
+    await r.track('L-anon-1', anonymous('IDP-anon-1'));
+    await r.track('L-anon-2', anonymous('IDP-anon-2'));
+    set(stub, EVENT.accountDisabled, { format: 'complex', session: { format: 'opaque', id: 'IDP-anon-1' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-anon-1']);
+    assert.equal(await r.isTracked('L-anon-2'), true);
+  });
+
+  it('CAEP session-revoked naming only a session ends only that session', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const ended: string[] = [];
+    const r = new SignalsReceiver({ transmitter: stub.url, onEndSessions: (ids) => { ended.push(...ids); }, log: quiet });
+    await r.start();
+    r.stop();
+    await r.track('L-sr-1', login('sr', 'IDP-sr-1'));
+    await r.track('L-sr-2', login('sr', 'IDP-sr-2'));
+    set(stub, EVENT.sessionRevoked, { format: 'complex', session: { format: 'opaque', id: 'IDP-sr-1' } });
+    await r.pollOnce();
+    await r.pollOnce();
+    assert.deepEqual(ended, ['L-sr-1']);
+    assert.equal(await r.isTracked('L-sr-2'), true);
   });
 
   it('a throwing onEndSessions: the index rows are removed first, the SET is acknowledged, and one line is logged', async () => {
