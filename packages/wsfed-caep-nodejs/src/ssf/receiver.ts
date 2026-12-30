@@ -76,7 +76,10 @@ const CALLBACK_FAILED = 'ssf: onEndSessions threw; the sessions were removed fro
 class Redeliver extends Error {
   /** The SET's events not yet applied, when the error leaves `#handle`. */
   remaining: RetryItem[] = [];
-  /** The event that failed, and the rows its lookup matched and could not open. */
+  /**
+   * The event that failed, and the rows its lookup matched and could not open: undefined when the
+   * lookup itself failed, so the person's sessions could not be listed at all.
+   */
   failedType?: string | undefined;
   unreadable?: UnreadableRow[] | undefined;
 
@@ -104,8 +107,14 @@ interface RetryItem {
    * Set when the event goes on the retry list: the rows its lookup could not open when the SET first
    * failed. A re-apply deletes only these, and only while each still carries the same sign-in marker.
    */
-  captured?: UnreadableRow[] | undefined;
+  captured?: Capture | undefined;
 }
+
+/**
+ * What the first failure of an event listed: the rows it could not open (an empty list when there were
+ * none), or `missing` when the person's sessions could not be listed at all.
+ */
+type Capture = UnreadableRow[] | 'missing';
 
 /**
  * Runs one session-index step for a SET. Any failure (the store's, the key provider's, a row under a
@@ -245,7 +254,7 @@ export class SignalsReceiver {
    * The SETs left for redelivery, by jti, oldest first: when each first failed, and which of its event
    * types have been applied (a redelivery does not apply them, or run their handlers, again).
    */
-  readonly #failing = new Map<string, { first: number; done: Set<string>; captured: Map<string, UnreadableRow[]> }>();
+  readonly #failing = new Map<string, { first: number; done: Set<string>; captured: Map<string, Capture> }>();
   /** Events past the retry window, applied again at the start of every poll; oldest first. */
   #retry: RetryItem[] = [];
   /** A run of drops from the full retry list has been logged; ends when the list has room. */
@@ -604,7 +613,7 @@ export class SignalsReceiver {
         // it again: reporting it would make the transmitter drop a revocation (RFC 8936 section 2.4).
         // Past the window it is reported, and its events are kept here and applied at every poll.
         if (err instanceof Redeliver) {
-          this.#leftForRedelivery(jti, err.remaining, err.failedType, err.unreadable ?? []);
+          this.#leftForRedelivery(jti, err.remaining, err.failedType, err.unreadable ?? 'missing');
           continue;
         }
         // RFC 8936 section 2.4: a SET the receiver could not accept is reported, not acknowledged.
@@ -658,7 +667,7 @@ export class SignalsReceiver {
         if (err instanceof Redeliver) {
           err.remaining = items.filter((i) => !done.has(i.type));
           err.failedType = item.type;
-          this.#remember(jti, done, item.type, err.unreadable ?? []);
+          this.#remember(jti, done, item.type, err.unreadable ?? 'missing');
         }
         throw err;
       }
@@ -709,14 +718,23 @@ export class SignalsReceiver {
         event.ended = false;
       }
     }
-    if (failed) throw failed;
+    if (failed) {
+      // The sessions were listed; a removal failed.
+      failed.unreadable = found.unreadable ?? [];
+      throw failed;
+    }
     // A row this process could not open matched: the sessions it could read are ended, and the event is
     // left for redelivery so that the rest are too.
     if (found.missed) {
       // Past the redelivery bound (an event from the retry list): the rows captured at its first
       // failure are deleted, each only while it still carries its sign-in marker; any other row this
-      // process cannot open is a newer sign-in, or one it can do nothing about, and is kept.
-      if (item.captured !== undefined && this.#index.discardUnreadable) {
+      // process cannot open is a newer sign-in and is kept, and is no failure. When the first failure
+      // could not list the person's sessions at all, this first listing becomes the capture, and the
+      // event stays on the list: the captured rows are deleted at the next retry.
+      if (item.captured === 'missing' && this.#index.discardUnreadable) {
+        item.captured = found.unreadable ?? [];
+        throw new Redeliver('the session index\'s key is not to hand');
+      } else if (Array.isArray(item.captured) && this.#index.discardUnreadable) {
         const slots = new Set((found.unreadable ?? []).map((r) => r.slot));
         const mine = item.captured.filter((r) => slots.has(r.slot));
         if (mine.length) await indexStep(async () => this.#index.discardUnreadable!(mine));
@@ -744,12 +762,14 @@ export class SignalsReceiver {
   }
 
   /** Records a SET's first failure (once, with one fixed log line) and the event types already applied. */
-  #remember(jti: string, done: Set<string>, type: string, unreadable: UnreadableRow[]): void {
+  #remember(jti: string, done: Set<string>, type: string, unreadable: Capture): void {
     const known = this.#failing.get(jti);
     if (known) {
       known.done = done;
-      // The rows are captured at an event's FIRST failure: one written since is a newer sign-in.
-      if (!known.captured.has(type)) known.captured.set(type, unreadable);
+      // The rows are captured at the first failure that could list them: one written since is a newer
+      // sign-in. A failure that could not list them leaves the capture missing.
+      const had = known.captured.get(type);
+      if (had === undefined || had === 'missing') known.captured.set(type, unreadable);
       return;
     }
     // Forgotten while in its window: it is past the window now, and was logged when it first failed.
@@ -774,7 +794,7 @@ export class SignalsReceiver {
    * its first failure it is not reported either, and the transmitter delivers it again. Past the window
    * it is reported in `setErrs` and its remaining events go on the retry list.
    */
-  #leftForRedelivery(jti: string, remaining: RetryItem[], failedType: string | undefined, unreadable: UnreadableRow[]): void {
+  #leftForRedelivery(jti: string, remaining: RetryItem[], failedType: string | undefined, unreadable: Capture): void {
     const failing = this.#failing.get(jti);
     const forgotten = this.#pastWindow.get(jti);
     const first = failing?.first ?? forgotten ?? this.#now();
@@ -790,8 +810,9 @@ export class SignalsReceiver {
       // The earlier of the SET's iat and its first failure here: an iat that is skewed late, or missing,
       // cannot widen what a late re-apply ends.
       // The rows captured at its first failure here; for a SET this receiver no longer remembers, the
-      // rows of this failure, which is the first it knows of.
-      const captured = failing?.captured.get(listed.type) ?? (listed.type === failedType ? unreadable : []);
+      // rows of this failure, which is the first it knows of. An event not yet looked up has listed
+      // nothing: its capture is missing.
+      const captured = failing?.captured.get(listed.type) ?? (listed.type === failedType ? unreadable : 'missing');
       const item = { ...listed, createdBy: this.#cutoff(listed.iat, first), captured };
       if (this.#retry.length >= this.#retryListSize) {
         this.#retry.shift();
