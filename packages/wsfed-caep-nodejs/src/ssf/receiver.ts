@@ -55,7 +55,7 @@ const MAX_HELD = 10_000;
 /** How many applied SET ids a receiver remembers, to apply a redelivered one once. */
 const MAX_APPLIED = 10_000;
 /** How many SETs left for redelivery a receiver remembers the first failure of, by default. */
-export const DEFAULT_PENDING_SETS_SIZE = 10_000;
+export const DEFAULT_FAILURE_TRACK_SIZE = 10_000;
 /** At most this many retry-list entries, or this long, per poll. */
 const RETRY_BUDGET_ENTRIES = 100;
 const RETRY_BUDGET_MS = 2000;
@@ -185,7 +185,7 @@ export interface SignalsReceiverOptions {
    * oldest is forgotten, and a forgotten SET that fails again is treated as past `retryWindowMs`
    * (reported and retry-listed), never given a new window. Default 10,000.
    */
-  pendingSetsSize?: number;
+  failureTrackSize?: number;
   /**
    * An event applied again from the retry list ends only the sessions created at or before its SET's
    * `iat` plus this, in milliseconds. The transmitter's clock and this one can differ, and signing a
@@ -223,11 +223,11 @@ interface StreamConfig {
 }
 
 export class SignalsReceiver {
-  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects' | 'retryWindowMs' | 'retryListSize' | 'retryClockSkewMs' | 'pendingSetsSize' | 'now'>> & SignalsReceiverOptions;
+  readonly #o: Required<Omit<SignalsReceiverOptions, 'headers' | 'tls' | 'subjectAttribute' | 'description' | 'pep' | 'addSubjects' | 'retryWindowMs' | 'retryListSize' | 'retryClockSkewMs' | 'failureTrackSize' | 'now'>> & SignalsReceiverOptions;
   readonly #retryWindow: number;
   readonly #retryListSize: number;
   readonly #retrySkew: number;
-  readonly #pendingSize: number;
+  readonly #failureTrackSize: number;
   /** SETs forgotten from `#failing` while still in their window, with their first failure: past it now. */
   readonly #pastWindow = new Map<string, number>();
   /** A retry pass ran out of budget, and that has been logged; ends at a pass that reached every entry. */
@@ -315,7 +315,7 @@ export class SignalsReceiver {
     this.#index = this.#o.sessionIndex;
     this.#retryWindow = count(options.retryWindowMs, DEFAULT_RETRY_WINDOW_MS, 'retryWindowMs', 0);
     this.#retryListSize = count(options.retryListSize, DEFAULT_RETRY_LIST_SIZE, 'retryListSize', 1);
-    this.#pendingSize = count(options.pendingSetsSize, DEFAULT_PENDING_SETS_SIZE, 'pendingSetsSize', 1);
+    this.#failureTrackSize = count(options.failureTrackSize, DEFAULT_FAILURE_TRACK_SIZE, 'failureTrackSize', 1);
     this.#retrySkew = count(options.retryClockSkewMs, DEFAULT_RETRY_CLOCK_SKEW_MS, 'retryClockSkewMs', 0);
     this.#now = options.now ?? Date.now;
     this.#addSubjects = options.addSubjects !== false;
@@ -730,10 +730,10 @@ export class SignalsReceiver {
     }
     // Forgotten while in its window: it is past the window now, and was logged when it first failed.
     if (this.#pastWindow.has(jti)) return;
-    if (this.#failing.size >= this.#pendingSize) {
+    if (this.#failing.size >= this.#failureTrackSize) {
       const [oldest, record] = this.#failing.entries().next().value!;
       this.#failing.delete(oldest);
-      if (this.#pastWindow.size >= this.#pendingSize) this.#pastWindow.delete(this.#pastWindow.keys().next().value!);
+      if (this.#pastWindow.size >= this.#failureTrackSize) this.#pastWindow.delete(this.#pastWindow.keys().next().value!);
       this.#pastWindow.set(oldest, record.first);
     }
     this.#failing.set(jti, { first: this.#now(), done });

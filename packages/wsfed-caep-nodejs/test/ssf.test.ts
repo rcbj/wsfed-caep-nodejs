@@ -10,7 +10,7 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RISC_EVENTS, StaticCacheKeyProvider, type TrackedSession, type SessionField, type LookupOptions, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
+import { CAEP_EVENTS, DEFAULT_ENDING_EVENTS, DEFAULT_EVENTS_REQUESTED, EVENT, MORE_ENDING_EVENTS, MemorySessionIndex, MemorySessionStore, RandomCacheKeyProvider, RISC_EVENTS, StaticCacheKeyProvider, type TrackedSession, StoredSessionIndex, type SessionRow, type SessionStore, type SessionField, type LookupOptions, WsFedError, SignalsReceiver, subjectOf, type WsFedLogin, type SignalEvent } from '../src/index.ts';
 import { randomBytes } from 'node:crypto';
 import { verifyCompactJws } from '../src/ssf/jws.ts';
 
@@ -564,7 +564,7 @@ describe('the Shared Signals receiver', () => {
     const quiet = { info() {}, warn() {}, error() {} };
     const index = hooked(new MemorySessionIndex(), { lookup: () => { throw new Error('database down'); } });
     const t = Date.now();
-    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, pendingSetsSize: 1, now: () => t, onEndSessions: () => {}, log: quiet });
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: index, failureTrackSize: 1, now: () => t, onEndSessions: () => {}, log: quiet });
     await r.start();
     r.stop();
     const a = set(stub, EVENT.accountDisabled, { format: 'iss_sub', iss: stub.url, sub: 'urn:uuid:evict-a' });
@@ -647,6 +647,49 @@ describe('the Shared Signals receiver', () => {
     }
     assert.equal(store.size, 0, 'the row is gone');
     assert.deepEqual(looked, [], 'and no subject call was made for it');
+  });
+
+  it('a sign-out with the index key not to hand logs once, does not throw, and leaves the entry to its lifetime', async () => {
+    const warns: string[] = [];
+    const real = new RandomCacheKeyProvider();
+    let down = false;
+    const provider = { current: () => real.current(), byId: (k: string) => real.byId(k), indexKey: () => { if (down) throw new Error('kms'); return real.indexKey(); } };
+    const store = new MemorySessionStore();
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new MemorySessionIndex({ store, cacheKeyProvider: provider }), onEndSessions: () => {}, log: { info() {}, warn: (m: string) => { warns.push(m); }, error() {} } });
+    await r.track('L-nokey', login('nokey', 'IDP-nokey'));
+    down = true;
+    await r.untrack('L-nokey');
+    assert.equal(warns.filter((m) => /sign-out could not reach the session index/.test(m)).length, 1);
+    assert.equal(store.size, 1, 'the entry is left to its lifetime');
+  });
+
+  it('a sign-out deletes an unreadable row unconditionally once it has changed under three versioned deletes', async () => {
+    const quiet = { info() {}, warn() {}, error() {} };
+    const rows = new Map<string, SessionRow>();
+    let version = 0;
+    // Every versioned delete loses to another writer; an unconditional one removes the row.
+    const store: SessionStore = {
+      get: (slot) => rows.get(slot),
+      put: (row) => { rows.set(row.slot, { ...row, version: ++version }); },
+      delete: (slot, expected) => {
+        const row = rows.get(slot);
+        if (!row) return false;
+        if (expected !== undefined) {
+          rows.set(slot, { ...row, version: ++version });
+          return false;
+        }
+        rows.delete(slot);
+        return true;
+      },
+      find: () => [],
+    };
+    const ik = randomBytes(32);
+    const k1 = randomBytes(32);
+    const writer = new StoredSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1, k2: randomBytes(32) }, 'k2', ik) });
+    const r = new SignalsReceiver({ transmitter: stub.url, sessionIndex: new StoredSessionIndex({ store, cacheKeyProvider: new StaticCacheKeyProvider({ k1 }, 'k1', ik) }), onEndSessions: () => {}, log: quiet });
+    await writer.add({ localId: 'L-busy', person: 'urn:uuid:busy' });
+    await r.untrack('L-busy');
+    assert.equal(rows.size, 0, 'the row is gone');
   });
 
   it('a complex subject that names only a session ends the local sessions started from it', async () => {
